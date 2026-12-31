@@ -158,11 +158,11 @@ function updateSetupFields() {
   elms.roleSource.disabled = busy || Boolean(fixedRole)
   elms.roleTarget.disabled = busy || Boolean(fixedRole)
   elms.sourceProfileField.hidden = role !== 'source'
-  elms.targetExecutableField.hidden = role !== 'target'
+  elms.targetExecutableField.hidden = !role
   if (elms.executableHint && appState?.defaults) {
     elms.executableHint.textContent = appState.defaults.executableDetected
       ? '已自动检测到 DSH 可执行文件；如不正确可以手动修改。'
-      : '未自动检测到可执行文件；可留空稍后配置，或填写完整路径。'
+      : '未自动检测到可执行文件；建议填写完整路径，尤其是 DSH 安装在非默认目录时。'
   }
   if (elms.terminalNote) {
     const terminal = appState?.terminal
@@ -700,9 +700,8 @@ function startPairing() {
     role: form.role,
     displayName,
     dshHome,
-    ...(form.role === 'source'
-      ? { profile: form.profile.trim() }
-      : { dshExecutable: form.dshExecutable.trim() }),
+    ...(form.role === 'source' ? { profile: form.profile.trim() } : {}),
+    ...(form.dshExecutable.trim() ? { dshExecutable: form.dshExecutable.trim() } : {}),
   }
   void postAction('/api/onboarding/start', body)
 }

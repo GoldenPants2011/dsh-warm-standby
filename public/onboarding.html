@@ -73,9 +73,9 @@
           <p class="hint">源端默认使用 desktop；如使用其他 Profile，请与 DSH 启动时一致。</p>
         </div>
         <div class="field" id="target-executable-field">
-          <label for="input-executable">目标 DSH 可执行文件</label>
+          <label for="input-executable">本机 DSH 可执行文件</label>
           <input id="input-executable" type="text" autocomplete="off" spellcheck="false" placeholder="例如：C:\Program Files\DeepSeek Harness\DeepSeek Harness.exe">
-          <p class="hint" id="executable-hint">可留空，启动后会在预检中提示；填写完整路径可让首次预检更顺利。</p>
+          <p class="hint" id="executable-hint">两端都可填写：源端用它读取 DSH 版本（DSH 停止时清单也能就绪），目标端用它做预检。留空时尝试自动检测。</p>
         </div>
       </div>
 

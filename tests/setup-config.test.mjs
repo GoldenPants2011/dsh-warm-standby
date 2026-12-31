@@ -24,6 +24,7 @@ async function makeRoot(t, prefix) {
 test('source pairing result writes a private key file and a launchable source setup', async t => {
   const root = await makeRoot(t, 'dsh-warm-standby-setup-source-')
   const stateDir = path.join(root, 'source-state')
+  const dshExecutable = path.join(root, 'DeepSeek Harness.exe')
   const linkKey = randomBytes(32)
   const config = await writePairingSetupConfig({
     stateDir,
@@ -42,6 +43,7 @@ test('source pairing result writes a private key file and a launchable source se
       deviceId: 'device-source',
       dshHome: path.join(root, 'dsh-home'),
       profile: 'desktop',
+      dshExecutable,
     },
     now: NOW,
   })
@@ -51,6 +53,7 @@ test('source pairing result writes a private key file and a launchable source se
   assert.equal(config.linkPort, null)
   assert.equal(config.listenHost, null)
   assert.equal(config.pairedAt, NOW.toISOString())
+  assert.equal(config.dshExecutable, path.resolve(dshExecutable))
   assert.deepEqual(await readSetupConfig(stateDir), config)
 
   const keyText = await readFile(pairingKeyFilePath(stateDir), 'utf8')
@@ -66,6 +69,7 @@ test('source pairing result writes a private key file and a launchable source se
   assert.equal(spec.args[spec.args.indexOf('--peer-url') + 1], 'http://192.168.50.20:43170')
   assert.equal(spec.args[spec.args.indexOf('--port') + 1], '43160')
   assert.equal(spec.args[spec.args.indexOf('--profile') + 1], 'desktop')
+  assert.equal(spec.args[spec.args.indexOf('--dsh-executable') + 1], path.resolve(dshExecutable))
   assert.equal(spec.localUrl, 'http://127.0.0.1:43160/')
   assert.equal(spec.healthUrl, 'http://127.0.0.1:43160/api/health')
 })

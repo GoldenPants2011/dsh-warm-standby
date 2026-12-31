@@ -241,6 +241,7 @@ export function buildRoleLaunchSpec({ config, stateDir }) {
       '--port', String(normalized.uiPort),
       '--peer-url', normalized.peerUrl,
     ]
+    if (normalized.dshExecutable) args.push('--dsh-executable', normalized.dshExecutable)
     if (normalized.dshHome) args.push('--dsh-home', normalized.dshHome)
     if (normalized.profile) args.push('--profile', normalized.profile)
     const localUrl = `http://${SOURCE_UI_HOST}:${normalized.uiPort}/`

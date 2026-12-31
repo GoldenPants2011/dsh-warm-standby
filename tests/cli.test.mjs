@@ -102,6 +102,43 @@ test('main CLI accepts state, peer and link key options', async t => {
   assert.equal(status.error.code, 'link_auth_failed')
 })
 
+test('main CLI resolves the DSH version from --dsh-executable without relying on a running DSH', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-cli-executable-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await new RoleStateStore({ stateDir: path.join(root, 'app-state'), localRole: 'source' }).ensure()
+  const executable = process.execPath
+  const child = spawn(process.execPath, [
+    'src/main.js',
+    '--port', '0',
+    '--dsh-home', path.join(root, 'missing-dsh'),
+    '--dsh-executable', executable,
+    '--state-dir', path.join(root, 'app-state'),
+  ], {
+    cwd: projectRoot,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  t.after(() => {
+    if (child.exitCode === null) child.kill()
+  })
+  const baseUrl = await waitForBaseUrl(child)
+  const environment = await (await fetch(`${baseUrl}/api/environment`)).json()
+  assert.equal(environment.dsh.executable.toLowerCase(), path.resolve(executable).toLowerCase())
+  assert.equal(environment.dsh.versionSource, 'executable')
+  assert.ok(environment.dsh.version)
+  assert.equal(environment.warnings.some(warning => warning.code === 'dsh_version_unresolved'), false)
+
+  const help = spawn(process.execPath, ['src/main.js', '--help'], {
+    cwd: projectRoot,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  t.after(() => {
+    if (help.exitCode === null) help.kill()
+  })
+  const helpResult = await waitForExit(help)
+  assert.equal(helpResult.code, 0)
+  assert.match(helpResult.output, /--dsh-executable/)
+})
+
 test('receiver CLI refuses a non-loopback target UI host', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-receiver-cli-'))
   t.after(() => rm(root, { recursive: true, force: true }))

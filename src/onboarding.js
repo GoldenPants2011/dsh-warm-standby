@@ -425,7 +425,7 @@ export async function createOnboardingService({
         displayName: existingSetup?.displayName ?? currentDefaults.displayName,
         dshHome: existingSetup?.dshHome ?? currentDefaults.dshHome,
         profile: fixedRole === 'source' ? (existingSetup?.profile ?? currentDefaults.profile) : null,
-        dshExecutable: fixedRole === 'target' ? (existingSetup?.dshExecutable ?? currentDefaults.dshExecutable) : null,
+        dshExecutable: existingSetup?.dshExecutable ?? currentDefaults.dshExecutable,
       }
     : null
 
@@ -540,11 +540,9 @@ export async function createOnboardingService({
       }
     }
     let dshExecutable = null
-    if (role === 'target') {
-      const rawExecutable = raw.dshExecutable ?? initialLocal?.dshExecutable ?? currentDefaults.dshExecutable
-      if (rawExecutable !== null && rawExecutable !== undefined && String(rawExecutable).trim() !== '') {
-        dshExecutable = optionalAbsolutePath(String(rawExecutable), '目标 DSH 可执行文件')
-      }
+    const rawExecutable = raw.dshExecutable ?? initialLocal?.dshExecutable ?? currentDefaults.dshExecutable
+    if (rawExecutable !== null && rawExecutable !== undefined && String(rawExecutable).trim() !== '') {
+      dshExecutable = optionalAbsolutePath(String(rawExecutable), 'DSH 可执行文件')
     }
     return { role, displayName, deviceId, dshHome, profile, dshExecutable }
   }

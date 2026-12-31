@@ -1,4 +1,5 @@
 import { parseArgs } from 'node:util'
+import path from 'node:path'
 import { APP_INFO } from './app-info.js'
 import { createStandbyServer } from './server.js'
 
@@ -13,8 +14,9 @@ function printUsage() {
     '选项：',
     '  --port <端口>          监听端口（默认 43160，可用 DSH_STANDBY_PORT 覆盖）',
     '  --host <地址>          回环地址 127.0.0.1 / localhost / ::1（默认 127.0.0.1）',
-    '  --dsh-home <目录>      DSH 数据目录（默认 DSH_HOME 或 ~/.dsh）',
-    '  --profile <名称>       DSH profile 名称（默认 DSH_PROFILE 或 desktop）',
+  '  --dsh-home <目录>      DSH 数据目录（默认 DSH_HOME 或 ~/.dsh）',
+  '  --dsh-executable <文件> DSH 可执行文件（DSH 停止时也能解析版本；默认读取 DSH_NODE_EXECUTABLE/DSH_EXECUTABLE 或运行进程）',
+  '  --profile <名称>       DSH profile 名称（默认 DSH_PROFILE 或 desktop）',
     '  --profile-dir <目录>   显式指定 DSH profile 目录',
     '  --state-dir <目录>     应用状态/基线目录（默认 DSH_STANDBY_STATE_DIR 或本机应用数据目录）',
     '  --peer-url <地址>      目标接收端地址，例如 http://target:43170（默认 DSH_STANDBY_PEER_URL）',
@@ -32,6 +34,7 @@ try {
       port: { type: 'string' },
       host: { type: 'string' },
       'dsh-home': { type: 'string' },
+      'dsh-executable': { type: 'string' },
       profile: { type: 'string' },
       'profile-dir': { type: 'string' },
       'state-dir': { type: 'string' },
@@ -73,6 +76,13 @@ const profileDir = values['profile-dir'] ?? process.env.DSH_STANDBY_PROFILE_DIR
 if (dshHome) detectionOptions.dshHome = dshHome
 if (profile) detectionOptions.profile = profile
 if (profileDir) detectionOptions.profileDir = profileDir
+const dshExecutable = values['dsh-executable'] ?? process.env.DSH_NODE_EXECUTABLE ?? process.env.DSH_EXECUTABLE
+if (dshExecutable) {
+  detectionOptions.env = {
+    ...process.env,
+    DSH_NODE_EXECUTABLE: path.resolve(dshExecutable),
+  }
+}
 const stateDir = values['state-dir'] ?? process.env.DSH_STANDBY_STATE_DIR ?? null
 const peerUrl = values['peer-url'] ?? process.env.DSH_STANDBY_PEER_URL ?? null
 const linkKeyFile = values['link-key-file'] ?? process.env.DSH_STANDBY_LINK_KEY_FILE ?? null

@@ -115,6 +115,8 @@
 - `--pair-existing`：读取已有 `role-state.json`（以及可能存在的旧 `setup.json`），显式进入历史终端重新配对（`mode=re-pair`）。本机角色由历史角色状态固定；如果普通应用仍在运行，入口会拒绝进入，要求先关闭旧应用窗口。
 - 没有 `setup.json` 但有 `role-state.json` 且未指定 `--pair-existing`：入口拒绝自动覆盖，并提示使用历史终端重新配对或新的状态目录。
 
+配对向导会为源端和目标端都提供“本机 DSH 可执行文件”字段，并保存到 `setup.json` 的 `dshExecutable`。launcher 启动源端时把它作为 `--dsh-executable` 传给 `src/main.js`；源端即使处于 DSH 停止状态、且 DSH 安装在非默认目录，也能从该文件读取版本。否则 `dsh_version_unresolved` 环境警告会让清单 `ready=false`，暂存同步返回 `source_manifest_not_ready`。目标端仍用它做激活预检中的版本与路径核对。
+
 配对邀请包含 `terminalKind`（`new` 或 `historical`）以及历史终端的角色状态摘要 `{state, owner, generation}`；全新终端的该字段为空。历史终端的摘要来自本机角色文件，不会在配对阶段修改；全新终端的最终基线由 `planPairingRoles` 决定。
 
 ### 发现与限时

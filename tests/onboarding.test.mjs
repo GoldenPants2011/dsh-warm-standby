@@ -148,12 +148,15 @@ async function startPairServices(t, network, { sourceOverrides = {}, targetOverr
   return { source, targets }
 }
 
-async function startDiscovery(instance, role, displayName) {
+async function startDiscovery(instance, role, displayName, extra = {}) {
   const result = await api(instance.baseUrl, '/api/onboarding/start', {
     method: 'POST',
-    body: role === 'source'
-      ? { role, displayName, profile: 'desktop' }
-      : { role, displayName },
+    body: {
+      role,
+      displayName,
+      ...(role === 'source' ? { profile: 'desktop' } : {}),
+      ...extra,
+    },
   })
   assert.equal(result.status, 200, JSON.stringify(result.payload))
   return result.payload.state
@@ -307,6 +310,33 @@ test('two terminals pair after mutual confirmation and exchange no long-term key
   const serializedState = JSON.stringify(await getState(source))
   assert.equal(serializedState.includes(sourceKey), false)
   assert.equal(serializedState.includes('privateKey'), false)
+})
+
+test('source pairing stores a DSH executable for launching while DSH is stopped', async t => {
+  const network = createMemoryNetwork()
+  const { source, targets } = await startPairServices(t, network)
+  const [target] = targets
+  const executable = path.join(source.root, 'DeepSeek Harness.exe')
+  await startDiscovery(target, 'target', 'Target workstation')
+  await startDiscovery(source, 'source', 'Source workstation', { dshExecutable: executable })
+  const discovered = await waitFor(async () => {
+    const state = await getState(source)
+    return state.candidates.some(candidate => candidate.role === 'target') ? state : null
+  })
+  assert.equal(discovered.local.dshExecutable, path.resolve(executable))
+  const candidate = discovered.candidates.find(item => item.role === 'target')
+  await requestFromSource(source, candidate)
+  const request = await waitFor(async () => (await getState(target)).incomingRequests[0])
+  const accepted = await api(target.baseUrl, '/api/onboarding/accept', {
+    method: 'POST',
+    body: { requestId: request.requestId },
+  })
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.payload))
+  await waitFor(async () => (await getState(source)).pairing?.stage === 'accepted')
+  const confirmed = await api(source.baseUrl, '/api/onboarding/confirm', { method: 'POST', body: {} })
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.payload))
+  const config = await readSetupConfig(source.stateDir)
+  assert.equal(config.dshExecutable, path.resolve(executable))
 })
 
 test('multiple target invitations are listed separately and role-incompatible candidates are marked', async t => {

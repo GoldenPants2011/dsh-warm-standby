@@ -1,6 +1,6 @@
 {
   "name": "dsh-warm-standby",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "独立于 DSH 插件的双机暖备应用：局域网首次配对、加密增量同步、完整工作区镜像、受控激活与回切。",
   "license": "MIT",

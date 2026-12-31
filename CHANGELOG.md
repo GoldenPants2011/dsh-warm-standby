@@ -2,6 +2,17 @@
 
 本项目遵循语义化版本；当前处于 0.2.x 预览阶段，行为与内部格式仍可能变化。
 
+## 0.2.1 - 尚未发布
+
+### 修复
+
+- 单桌面入口启动源端时保存并传递本机 DSH 可执行文件（`setup.json` 的 `dshExecutable` → `--dsh-executable`）。DSH 已停止且安装在非默认目录时，不再因 `dsh_version_unresolved` 警告导致源端清单不就绪、暂存同步被拒绝。
+- 配对向导对源端和目标端都提供“本机 DSH 可执行文件”字段；`src/main.js` 新增 `--dsh-executable`，也可通过 `DSH_NODE_EXECUTABLE` / `DSH_EXECUTABLE` 提供。
+
+### 测试
+
+- 新增源端可执行文件持久化、源端启动参数、`--dsh-executable` 版本解析的回归测试，并更新部署与故障排查文档。
+
 ## 0.2.0 - 尚未发布
 
 ### 新增
