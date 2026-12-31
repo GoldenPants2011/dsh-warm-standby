@@ -1,0 +1,11 @@
+import { readFileSync } from 'node:fs'
+
+const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+export const APP_INFO = Object.freeze({
+  id: packageJson.name,
+  name: 'DSH 独立暖备',
+  version: packageJson.version,
+  phase: 'preview',
+  phaseLabel: '预览版',
+})

@@ -1,0 +1,11 @@
+node_modules/
+*.log
+.DS_Store
+data/
+tmp/
+coverage/
+*.tgz
+.env
+.env.*
+!.env.example
+link-key*.txt

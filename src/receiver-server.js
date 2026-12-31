@@ -1,0 +1,576 @@
+import http from 'node:http'
+import path from 'node:path'
+import { ActivationApplyError, applyActivationDshData } from './activation-apply.js'
+import { collectTargetPreflight, probeTargetSystem } from './activation-preflight.js'
+import { APP_INFO } from './app-info.js'
+import { getActivityLogger } from './activity-log.js'
+import { deriveLinkKeys, LinkError, openLinkPayload, sealLinkPayload } from './link-crypto.js'
+import {
+  computeFlowStageIndex,
+  mirrorSourceRole,
+  readTargetFlowArtifacts,
+} from './flow-stage.js'
+import { loadPathMappingView, PathMappingStore } from './path-mapping.js'
+import { ProfileStagingStore, ProfileSyncError } from './profile-sync.js'
+import { claimTargetOwnership, RoleFlipError } from './role-flip.js'
+import { demoteTargetOwnership, RoleFailbackError } from './role-failback.js'
+import {
+  evaluateRolePair,
+  evaluateStagingGuard,
+  RoleStateStore,
+  roleStateSummary,
+} from './role-state.js'
+import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging-engine.js'
+import { resolveStandbyPaths } from './standby-paths.js'
+import { WorkspaceFilesStagingStore, WorkspaceFilesSyncError } from './workspace-files-sync.js'
+import { applyWorkspaceFilePlan, WorkspaceFilesApplyError } from './workspace-files-apply.js'
+
+const PURPOSE_BY_PATH = new Map([
+  ['/api/link/ping', 'ping'],
+  ['/api/link/staging-state', 'staging-state'],
+  ['/api/link/stage/begin', 'stage-begin'],
+  ['/api/link/stage/chunk', 'stage-chunk'],
+  ['/api/link/stage/finish', 'stage-finish'],
+  ['/api/link/profile/begin', 'profile-begin'],
+  ['/api/link/profile/chunk', 'profile-chunk'],
+  ['/api/link/profile/finish', 'profile-finish'],
+  ['/api/link/workspace-files/begin', 'workspace-files-begin'],
+  ['/api/link/workspace-files/chunk', 'workspace-object-chunk'],
+  ['/api/link/workspace-files/finish', 'workspace-files-finish'],
+  ['/api/link/activation-preflight', 'activation-preflight'],
+  ['/api/link/activation/claim', 'activation-claim'],
+  ['/api/link/activation/failback', 'activation-failback'],
+  ['/api/link/activation/apply-workspace-files', 'activation-workspace-apply'],
+  ['/api/link/activation/apply-dsh-data', 'activation-dsh-apply'],
+])
+
+function sendJson(response, statusCode, value) {
+  const payload = Buffer.from(JSON.stringify(value))
+  response.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': payload.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  })
+  response.end(payload)
+}
+
+function readRequestBody(request, limitBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    let tooLarge = false
+    request.on('data', chunk => {
+      total += chunk.length
+      if (total > limitBytes) {
+        tooLarge = true
+        chunks.length = 0
+        return
+      }
+      if (!tooLarge) chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (tooLarge) reject(new ReceiverError('payload_too_large', '请求体超过接收端限制。'))
+      else resolve(Buffer.concat(chunks))
+    })
+    request.on('error', reject)
+  })
+}
+
+function parseJsonPayload(buffer) {
+  try {
+    return JSON.parse(buffer.toString('utf8'))
+  } catch (error) {
+    throw new ReceiverError('invalid_payload', '解密后的载荷不是有效 JSON。', { cause: error })
+  }
+}
+
+export function createReceiverServer({
+  stateDir,
+  stagingDir = null,
+  linkKey,
+  maxBodyBytes = 64 * 1024 * 1024,
+  roleStateStore = null,
+  dshHome = null,
+  dshExecutable = null,
+  systemProbe = null,
+  pathMappingStore = null,
+  standbyPaths = null,
+}) {
+  if (!stateDir) throw new Error('stateDir is required')
+  const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
+  const receiver = new StagingReceiver({
+    stateDir,
+    stagingDir: paths.effective.stagingDir,
+    batchesDir: paths.effective.stagingBatchesDir,
+  })
+  const keys = deriveLinkKeys(linkKey)
+  const roleStore = roleStateStore ?? new RoleStateStore({ stateDir, localRole: 'target' })
+  const mappingStore = pathMappingStore ?? new PathMappingStore({ stateDir })
+  const mappingView = state => loadPathMappingView({ store: mappingStore, stagingState: state })
+  const profileStore = new ProfileStagingStore({ stateDir, stagingRoot: paths.effective.profileStagingDir })
+  const workspaceFilesStore = new WorkspaceFilesStagingStore({ stateDir, rootDir: paths.effective.workspaceFilesStagingDir })
+  const activityLog = getActivityLogger({ stateDir, app: 'target', logsDir: paths.effective.logsDir })
+  const preflightContext = {
+    ...(dshHome ? { dshHome } : {}),
+    ...(dshExecutable ? { dshExecutable } : {}),
+    ...(systemProbe ? { systemProbe } : {}),
+    pathMappingStore: mappingStore,
+  }
+
+  return http.createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url ?? '/', 'http://receiver.local')
+      const purpose = PURPOSE_BY_PATH.get(url.pathname)
+      if (!purpose) {
+        sendJson(response, 404, { error: 'not_found' })
+        return
+      }
+      if (request.method !== 'POST') {
+        response.setHeader('Allow', 'POST')
+        sendJson(response, 405, { error: 'method_not_allowed' })
+        return
+      }
+
+      let envelope
+      try {
+        envelope = JSON.parse((await readRequestBody(request, maxBodyBytes)).toString('utf8'))
+      } catch (error) {
+        if (error instanceof ReceiverError) {
+          sendJson(response, 413, { error: error.code })
+          return
+        }
+        sendJson(response, 400, { error: 'invalid_link_request' })
+        return
+      }
+
+      let opened
+      try {
+        opened = openLinkPayload({ key: keys.sourceToTarget, purpose, envelope })
+      } catch (error) {
+        if (error instanceof LinkError) {
+          sendJson(response, 400, { error: 'invalid_link_request' })
+          return
+        }
+        throw error
+      }
+
+      let payload
+      try {
+        if (purpose === 'ping') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole = null
+          let roleError = null
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            roleError = {
+              code: error.code ?? 'role_state_error',
+              message: error.message,
+            }
+          }
+          const roleCheck = targetRole && requestPayload.sourceRole
+            ? evaluateRolePair(requestPayload.sourceRole, targetRole)
+            : null
+          const stagingState = await receiver.readState()
+          const sourceMirror = await mirrorSourceRole(stateDir, requestPayload.sourceRole).catch(() => null)
+          const artifacts = await readTargetFlowArtifacts(stateDir)
+          const flowIndex = computeFlowStageIndex({
+            sourceRole: sourceMirror,
+            targetRole,
+            stagingExists: Boolean(stagingState),
+            ...artifacts,
+          })
+          payload = {
+            ok: true,
+            protocol: LINK_PROTOCOL_VERSION,
+            role: 'standby-target',
+            app: { name: APP_INFO.name, version: APP_INFO.version },
+            receivedAt: new Date().toISOString(),
+            staging: receiver.summary(stagingState),
+            flow: { index: flowIndex },
+            roleState: roleStateSummary(targetRole),
+            roleError,
+            roleCheck,
+          }
+        } else if (purpose === 'staging-state') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          const state = await receiver.readState()
+          payload = {
+            ok: true,
+            protocol: LINK_PROTOCOL_VERSION,
+            target: receiver.summary(state),
+            state: state
+              ? {
+                  exists: true,
+                  updatedAt: state.updatedAt,
+                  source: state.source,
+                  manifest: state.manifest,
+                }
+              : { exists: false },
+          }
+        } else if (purpose === 'stage-begin') {
+          const beginPayload = parseJsonPayload(opened.plaintext)
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          const guard = evaluateStagingGuard({
+            sourceRole: beginPayload.sourceRole,
+            targetRole,
+          })
+          if (!guard.ok) {
+            const first = guard.blockers[0]
+            throw new ReceiverError(
+              first?.code ?? 'role_state_blocked',
+              first?.message ?? '两端角色状态不允许写入目标暂存。',
+            )
+          }
+          payload = await receiver.beginBatch(beginPayload)
+          await activityLog.action('staging.batch_begin', '接收源端暂存批次', {
+            batchId: beginPayload.batchId,
+            uploadCount: Array.isArray(payload.uploads) ? payload.uploads.length : 0,
+          })
+        } else if (purpose === 'stage-chunk') {
+          payload = await receiver.writeChunkPacket(opened.plaintext)
+        } else if (purpose === 'stage-finish') {
+          const finishPayload = parseJsonPayload(opened.plaintext)
+          payload = await receiver.finishBatch(finishPayload)
+          await activityLog.action('staging.batch_finish', '提交源端暂存批次', {
+            batchId: finishPayload.batchId ?? null,
+            targetUpdatedAt: payload?.target?.updatedAt ?? null,
+            targetSessions: payload?.target?.sessions?.count ?? null,
+          })
+        } else if (purpose === 'profile-begin') {
+          const beginPayload = parseJsonPayload(opened.plaintext)
+          if (beginPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          const guard = evaluateStagingGuard({
+            sourceRole: beginPayload.sourceRole,
+            targetRole,
+          })
+          if (!guard.ok) {
+            const first = guard.blockers[0]
+            throw new ReceiverError(
+              first?.code ?? 'role_state_blocked',
+              first?.message ?? '两端角色状态不允许写入目标 Profile 暂存。',
+            )
+          }
+          payload = await profileStore.begin({
+            syncId: beginPayload.syncId,
+            inventory: beginPayload.inventory,
+            sourceRole: beginPayload.sourceRole ?? null,
+          })
+          await activityLog.action('profile.begin', '接收 Profile 暂存会话', {
+            files: beginPayload.inventory?.summary?.fileCount ?? null,
+            totalBytes: beginPayload.inventory?.summary?.totalBytes ?? null,
+            bundleCount: beginPayload.inventory?.summary?.bundleCount ?? null,
+            excludedBundles: beginPayload.inventory?.excludedBundles ?? [],
+          })
+        } else if (purpose === 'profile-chunk') {
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入 Profile 暂存。')
+          }
+          payload = await profileStore.writeChunkPacket(opened.plaintext)
+        } else if (purpose === 'profile-finish') {
+          const finishPayload = parseJsonPayload(opened.plaintext)
+          if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交 Profile 暂存。')
+          }
+          payload = await profileStore.finish({ syncId: finishPayload.syncId })
+          await activityLog.action('profile.finish', '提交 Profile 暂存', {
+            bundleCount: payload?.staged?.profile?.bundles?.length ?? null,
+            fileCount: payload?.staged?.profile?.fileCount ?? null,
+            totalBytes: payload?.staged?.profile?.totalBytes ?? null,
+          })
+        } else if (purpose === 'workspace-files-begin') {
+          const beginPayload = parseJsonPayload(opened.plaintext)
+          if (beginPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          const guard = evaluateStagingGuard({
+            sourceRole: beginPayload.sourceRole,
+            targetRole,
+          })
+          if (!guard.ok) {
+            const first = guard.blockers[0]
+            throw new ReceiverError(
+              first?.code ?? 'role_state_blocked',
+              first?.message ?? '两端角色状态不允许写入目标工作区文件暂存。',
+            )
+          }
+          payload = await workspaceFilesStore.begin({
+            syncId: beginPayload.syncId,
+            manifest: beginPayload.manifest,
+            sourceRole: beginPayload.sourceRole ?? null,
+          })
+          await activityLog.action('workspace_files.begin', '接收工作区文件同步会话', {
+            fileCount: payload.fileCount ?? null,
+            totalBytes: payload.totalBytes ?? null,
+            neededObjects: Array.isArray(payload.neededDigests) ? payload.neededDigests.length : null,
+            neededBytes: payload.neededBytes ?? null,
+          })
+        } else if (purpose === 'workspace-object-chunk') {
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入工作区文件暂存。')
+          }
+          payload = await workspaceFilesStore.writeChunkPacket(opened.plaintext)
+        } else if (purpose === 'workspace-files-finish') {
+          const finishPayload = parseJsonPayload(opened.plaintext)
+          if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交工作区文件暂存。')
+          }
+          payload = await workspaceFilesStore.finish({ syncId: finishPayload.syncId })
+          await activityLog.action('workspace_files.finish', '提交工作区文件暂存', {
+            workspaceCount: payload?.staged?.summary?.workspaceCount ?? null,
+            fileCount: payload?.staged?.summary?.fileCount ?? null,
+            totalBytes: payload?.staged?.summary?.totalBytes ?? null,
+            uniqueObjects: payload?.staged?.summary?.uniqueObjects ?? null,
+          })
+        } else if (purpose === 'activation-preflight') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          const preflight = await collectTargetPreflight({
+            receiver,
+            roleStore,
+            sourceRole: requestPayload.sourceRole ?? null,
+            sourceProfile: requestPayload.sourceProfile ?? null,
+            sourceWorkspaceFiles: requestPayload.sourceWorkspaceFiles ?? null,
+            ...preflightContext,
+          })
+          payload = { ok: true, preflight }
+        } else if (purpose === 'activation-claim') {
+          const claimPayload = parseJsonPayload(opened.plaintext)
+          if (claimPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          const probe = systemProbe ?? probeTargetSystem
+          const claimed = await claimTargetOwnership({
+            stateDir,
+            roleStore,
+            activationId: claimPayload.activationId,
+            generation: claimPayload.generation,
+            probe: () => probe({ dshExecutable }),
+          })
+          await activityLog.action('activation.claim', '目标端接管所有权（active）', {
+            activationId: claimed.activationId,
+            generation: claimed.generation,
+            owner: claimed.owner,
+            state: claimed.state,
+          })
+          payload = { ok: true, roleState: roleStateSummary(claimed) }
+        } else if (purpose === 'activation-failback') {
+          const failbackPayload = parseJsonPayload(opened.plaintext)
+          if (failbackPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          if (failbackPayload.confirm !== true) {
+            throw new ReceiverError('role_failback_confirmation_required', '回切必须由源端显式确认。')
+          }
+          const probe = systemProbe ?? probeTargetSystem
+          const demoted = await demoteTargetOwnership({
+            stateDir,
+            roleStore,
+            sourceRole: failbackPayload.sourceRole,
+            activationId: failbackPayload.activationId,
+            generation: failbackPayload.generation,
+            probe: () => probe({ dshExecutable }),
+          })
+          await activityLog.action('activation.failback', '目标端回切为待命（standby/owner=source）', {
+            activationId: failbackPayload.activationId,
+            generation: demoted.roleState.generation,
+            archiveName: demoted.archiveName,
+            archivedFiles: demoted.archivedFiles,
+          })
+          payload = {
+            ok: true,
+            roleState: demoted.roleState,
+            archiveName: demoted.archiveName,
+            archivedFiles: demoted.archivedFiles,
+          }
+        } else if (purpose === 'activation-workspace-apply' || purpose === 'activation-dsh-apply') {
+          const applyPayload = parseJsonPayload(opened.plaintext)
+          if (applyPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          if (applyPayload.confirm !== true) {
+            throw new ReceiverError('activation_apply_confirmation_required', '激活写入必须由源端显式确认。')
+          }
+          const activationId = typeof applyPayload.activationId === 'string' ? applyPayload.activationId.trim() : ''
+          if (!activationId) {
+            throw new ReceiverError('activation_apply_activation_missing', '激活写入缺少激活标识。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          const sourceRole = applyPayload.sourceRole
+          if (!sourceRole || sourceRole.state !== 'fenced' || sourceRole.owner !== 'source'
+            || sourceRole.activationId !== activationId) {
+            throw new ReceiverError(
+              'activation_source_not_fenced',
+              '源端尚未为本次激活进入写栅栏，目标端拒绝执行激活写入。',
+            )
+          }
+          if (!Number.isInteger(applyPayload.generation)
+            || sourceRole.generation !== applyPayload.generation
+            || targetRole.generation !== applyPayload.generation) {
+            throw new ReceiverError('activation_generation_mismatch', '源端与目标端所有权代次不一致，拒绝激活写入。')
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝激活写入。')
+          }
+          const pair = evaluateRolePair(sourceRole, roleStateSummary(targetRole))
+          if (!pair.ok) {
+            const first = pair.blockers[0]
+            throw new ReceiverError(first?.code ?? 'role_state_blocked', first?.message ?? '双端角色状态不允许激活写入。')
+          }
+          await mirrorSourceRole(stateDir, sourceRole).catch(() => {})
+          const state = await receiver.readState()
+          const view = await mappingView(state)
+          const probe = systemProbe ?? probeTargetSystem
+          if (purpose === 'activation-workspace-apply') {
+            const record = await applyWorkspaceFilePlan({
+              stateDir,
+              mappingView: view,
+              objectsRoot: path.join(paths.effective.workspaceFilesStagingDir, 'objects'),
+              backupsRoot: paths.effective.activationBackupsDir,
+              confirm: true,
+              probe: () => probe({ dshExecutable }),
+            })
+            await activityLog.action('activation.workspace_apply', '链接触发目标工作区文件应用', {
+              activationId,
+              addedFiles: record.addedFiles,
+              overwrittenFiles: record.overwrittenFiles,
+              unchangedFiles: record.unchangedFiles,
+              bytesWritten: record.bytesWritten,
+              backupName: record.backupName,
+            })
+            payload = {
+              ok: true,
+              result: {
+                addedFiles: record.addedFiles,
+                overwrittenFiles: record.overwrittenFiles,
+                unchangedFiles: record.unchangedFiles,
+                bytesWritten: record.bytesWritten,
+                backupName: record.backupName,
+              },
+            }
+          } else {
+            const record = await applyActivationDshData({
+              stateDir,
+              stagingDir: paths.effective.stagingDir,
+              dshHome,
+              stagingState: state,
+              mappingView: view,
+              confirm: true,
+              probe: () => probe({ dshExecutable }),
+            })
+            await activityLog.action('activation.dsh_apply', '链接触发目标 DSH 数据应用', {
+              activationId,
+              runId: record.runId,
+              sessions: record.sessions,
+              sessionsSkipped: record.sessionsSkipped,
+              workspaces: record.workspaces,
+              backupName: record.backupName,
+            })
+            payload = {
+              ok: true,
+              result: {
+                runId: record.runId,
+                sessions: record.sessions,
+                sessionsSkipped: record.sessionsSkipped,
+                workspaces: record.workspaces,
+                backupName: record.backupName,
+              },
+            }
+          }
+        } else {
+          throw new ReceiverError('unsupported_endpoint', '不支持的链路端点。')
+        }
+      } catch (error) {
+        if (error instanceof ReceiverError || error instanceof ProfileSyncError
+          || error instanceof WorkspaceFilesSyncError || error instanceof RoleFlipError
+          || error instanceof WorkspaceFilesApplyError || error instanceof ActivationApplyError
+          || error instanceof RoleFailbackError) {
+          await activityLog.action('link_request_failed', '目标端处理链路请求失败', {
+            purpose,
+            code: error.code,
+            message: error.message,
+          })
+          payload = { ok: false, error: { code: error.code, message: error.message } }
+        } else {
+          console.error('[dsh-warm-standby] receiver failed:', error?.message ?? error)
+          payload = { ok: false, error: { code: 'internal_error', message: '目标端处理失败。' } }
+        }
+      }
+
+      const reply = sealLinkPayload({
+        key: keys.targetToSource,
+        purpose,
+        id: opened.id,
+        plaintext: Buffer.from(JSON.stringify(payload), 'utf8'),
+      })
+      sendJson(response, 200, reply)
+    } catch (error) {
+      console.error('[dsh-warm-standby] receiver request failed:', error?.message ?? error)
+      if (!response.headersSent) sendJson(response, 500, { error: 'internal_error' })
+      else response.destroy()
+    }
+  })
+}

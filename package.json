@@ -1,0 +1,50 @@
+{
+  "name": "dsh-warm-standby",
+  "version": "0.1.0",
+  "private": true,
+  "description": "独立于 DSH 插件的双机暖备应用：加密增量同步、完整工作区镜像、受控激活与回切。",
+  "license": "MIT",
+  "author": "dsh-warm-standby contributors",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "os": [
+    "win32"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "warm-standby",
+    "disaster-recovery",
+    "failover",
+    "windows"
+  ],
+  "bin": {
+    "dsh-warm-standby": "src/cli.js"
+  },
+  "files": [
+    "src",
+    "public",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GoldenPants2011/dsh-warm-standby.git"
+  },
+  "bugs": {
+    "url": "https://github.com/GoldenPants2011/dsh-warm-standby/issues"
+  },
+  "homepage": "https://github.com/GoldenPants2011/dsh-warm-standby#readme",
+  "scripts": {
+    "start": "node src/main.js",
+    "cli": "node src/cli.js",
+    "test": "node --test",
+    "test:activation-e2e": "node --test tests/activation-link.test.mjs"
+  }
+}

@@ -1,0 +1,308 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { createReceiverUiServer } from '../src/receiver-ui-server.js'
+import { STAGING_STATE_SCHEMA } from '../src/staging-engine.js'
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  return `http://127.0.0.1:${address.port}`
+}
+
+function requestWithHost(url, host) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url)
+    const request = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      method: 'GET',
+      headers: { host },
+    }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => {
+        body += chunk
+      })
+      response.on('end', () => resolve({ status: response.statusCode, body }))
+    })
+    request.on('error', reject)
+    request.end()
+  })
+}
+
+test('target UI status is loopback-only, read-only and exposes only a safe staging summary', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-target-ui-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'staging')
+  const server = createReceiverUiServer({ stateDir, stagingDir, linkPort: 43170 })
+  const baseUrl = await listen(server)
+  t.after(() => new Promise(resolve => server.close(() => resolve())))
+
+  const emptyStatus = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(emptyStatus.app.name, 'DSH 独立暖备')
+  assert.equal(emptyStatus.receiver.role, 'standby-target')
+  assert.equal(emptyStatus.receiver.activation, 'not_implemented')
+  assert.equal(emptyStatus.receiver.linkPort, 43170)
+  assert.equal(emptyStatus.receiver.loopbackOnly, true)
+  assert.equal(emptyStatus.staging.exists, false)
+  assert.equal(emptyStatus.staging.sessions.count, 0)
+  assert.equal(emptyStatus.roleState.localRole, 'target')
+  assert.equal(emptyStatus.roleState.owner, 'source')
+  assert.equal(emptyStatus.roleState.generation, 1)
+  assert.equal(emptyStatus.roleState.state, 'standby')
+  assert.deepEqual(emptyStatus.applyRuns, { workspaceFiles: false, activation: false })
+  assert.equal(emptyStatus.flow.index, 2)
+
+  const page = await fetch(`${baseUrl}/`)
+  assert.equal(page.status, 200)
+  assert.match(page.headers.get('content-type'), /text\/html/)
+  const pageHtml = await page.text()
+  assert.match(pageHtml, /DSH 独立暖备 · 目标端/)
+  assert.match(pageHtml, /\/target-app\.js/)
+  const targetScript = await (await fetch(`${baseUrl}/target-app.js`)).text()
+  assert.match(targetScript, /目标端接收状态/)
+  assert.match(targetScript, /function renderFlowChain/)
+  assert.match(targetScript, /function toggleCardCollapsed/)
+  assert.match(targetScript, /function renderFlowOverview/)
+  assert.match(targetScript, /仅写入目标数据（不翻转所有权）/)
+  assert.match(targetScript, /function scrollToStage/)
+  assert.match(targetScript, /phase-jump/)
+  assert.match(targetScript, /back-to-top/)
+  assert.match(targetScript, /flow-lane-/)
+  assert.match(targetScript, /双端时序/)
+  assert.match(targetScript, /stage: '01'/)
+  assert.match(targetScript, /stage: '06'/)
+  assert.match(targetScript, /工作区文件落盘与应用/)
+  const targetStages = [...targetScript.matchAll(/number: '0\d'/g)].map(match => match[0])
+  assert.deepEqual(targetStages.slice(0, 7), [1, 2, 3, 4, 5, 6, 7].map(n => `number: '0${n}'`))
+  assert.equal((await fetch(`${baseUrl}/styles.css`)).status, 200)
+  assert.equal((await fetch(`${baseUrl}/app.js`)).status, 404)
+
+  const refusedMethod = await fetch(`${baseUrl}/api/target/status`, { method: 'POST' })
+  assert.equal(refusedMethod.status, 405)
+  assert.equal(refusedMethod.headers.get('allow'), 'GET')
+  assert.equal((await refusedMethod.json()).error, 'method_not_allowed')
+  assert.equal((await fetch(`${baseUrl}/api/unknown`)).status, 404)
+
+  const foreignHost = await requestWithHost(`${baseUrl}/api/target/status`, 'attacker.example')
+  assert.equal(foreignHost.status, 403)
+
+  const sourceHome = 'C:\\secret-source-home\\.dsh'
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(path.join(stateDir, 'staging-state.json'), JSON.stringify({
+    schema: STAGING_STATE_SCHEMA,
+    role: 'standby-target',
+    updatedAt: '2026-01-02T03:04:05.000Z',
+    source: { dshHome: sourceHome, profile: 'desktop', dshVersion: '0.4.1-alpha.1' },
+    app: { id: 'dsh-warm-standby', name: 'DSH 独立暖备', version: '0.1.0' },
+    lastBatchId: 'batch-1234567890abcdef',
+    manifest: {
+      sessions: { count: 4, totalFrames: 12, totalBytes: 12345 },
+      attachments: {
+        counts: {
+          imageObjects: 2,
+          fileObjects: 1,
+          objectBytes: 9999,
+          verifiedObjects: 3,
+          aliases: 1,
+          validAliases: 1,
+        },
+      },
+      workspace: {
+        sha256: 'a'.repeat(64),
+        count: 2,
+        sizeBytes: 777,
+        workspaces: [
+          { id: 'w1', title: 'Workspace one', path: 'X:\\missing-a' },
+          { id: 'w2', title: 'Workspace two', path: 'X:\\missing-b' },
+        ],
+      },
+      profile: { dshVersion: '0.4.1-alpha.1', bundleCount: 5, sessionPresets: [] },
+    },
+  }, null, 2))
+
+  const populated = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(populated.staging.exists, true)
+  assert.equal(populated.staging.updatedAt, '2026-01-02T03:04:05.000Z')
+  assert.equal(populated.staging.lastBatchId, 'batch-1234567890abcdef')
+  assert.deepEqual(populated.staging.source, {
+    profile: 'desktop',
+    dshVersion: '0.4.1-alpha.1',
+  })
+  assert.equal(populated.staging.sessions.count, 4)
+  assert.equal(populated.staging.sessions.totalFrames, 12)
+  assert.equal(populated.staging.attachments.counts.verifiedObjects, 3)
+  assert.equal(populated.staging.workspace.sha256, 'a'.repeat(64))
+  assert.equal(populated.staging.workspace.sizeBytes, 777)
+  assert.equal(populated.pathMapping.summary.total, 2)
+  assert.equal(populated.pathMapping.summary.unresolvedCount, 2)
+  assert.equal(populated.pathMapping.workspaces[0].prefillTargetPath, 'X:\\missing-a')
+  assert.equal(JSON.stringify(populated).includes('secret-source-home'), false)
+  assert.equal(JSON.stringify(populated).includes('dshHome'), false)
+})
+
+test('target UI path mapping API validates and persists the editable config file', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-target-mapping-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'staging')
+  const existingA = path.join(root, 'existing-a')
+  const existingB = path.join(root, 'existing-b')
+  await mkdir(existingA, { recursive: true })
+  await mkdir(existingB, { recursive: true })
+  await mkdir(stateDir, { recursive: true })
+  const registryText = JSON.stringify({
+    unit: 'workspace',
+    tables: {
+      workspaces: {
+        w1: { title: 'Workspace one', defaultEnvironmentId: 'e1', sessionIds: [] },
+        w2: { title: 'Workspace two', defaultEnvironmentId: 'e2', sessionIds: [] },
+      },
+      environments: {
+        e1: { resources: [{ kind: 'dir', path: 'X:\\missing-a' }] },
+        e2: { resources: [{ kind: 'dir', path: 'X:\\missing-b' }] },
+      },
+    },
+  }, null, 2)
+  await mkdir(path.join(stagingDir, 'storages'), { recursive: true })
+  await writeFile(path.join(stagingDir, 'storages', 'workspace.json'), registryText, 'utf8')
+  const registrySha256 = createHash('sha256').update(registryText).digest('hex')
+  await writeFile(path.join(stateDir, 'staging-state.json'), JSON.stringify({
+    schema: STAGING_STATE_SCHEMA,
+    role: 'standby-target',
+    updatedAt: '2026-01-02T03:04:05.000Z',
+    source: { dshHome: 'C:\\source\\.dsh', profile: 'desktop', dshVersion: '0.4.1-alpha.1' },
+    app: { id: 'dsh-warm-standby', name: 'DSH 独立暖备', version: '0.1.0' },
+    lastBatchId: 'batch-1',
+    manifest: {
+      ready: true,
+      sessions: { count: 1, totalFrames: 2, totalBytes: 100 },
+      attachments: { counts: { verifiedObjects: 0, objectBytes: 0 } },
+      workspace: {
+        sha256: registrySha256,
+        count: 2,
+        sizeBytes: Buffer.byteLength(registryText),
+        workspaces: [
+          { id: 'w1', title: 'Workspace one', path: 'X:\\missing-a' },
+          { id: 'w2', title: 'Workspace two', path: 'X:\\missing-b' },
+        ],
+      },
+      profile: { dshVersion: '0.4.1-alpha.1', bundleCount: 1, sessionPresets: [] },
+    },
+  }, null, 2))
+
+  const server = createReceiverUiServer({ stateDir, stagingDir, linkPort: 43170 })
+  const baseUrl = await listen(server)
+  t.after(() => new Promise(resolve => server.close(() => resolve())))
+
+  const initial = await (await fetch(`${baseUrl}/api/target/path-mapping`)).json()
+  assert.equal(initial.pathMapping.configExists, false)
+  assert.equal(initial.pathMapping.workspaces.length, 2)
+  assert.equal(initial.pathMapping.summary.unresolvedCount, 2)
+  assert.equal(initial.pathMapping.workspaces[0].prefillTargetPath, 'X:\\missing-a')
+
+  const mappingPage = await fetch(`${baseUrl}/mapping`)
+  assert.equal(mappingPage.status, 200)
+  assert.match(await mappingPage.text(), /\/target-mapping\.js/)
+  const mappingScript = await (await fetch(`${baseUrl}/target-mapping.js`)).text()
+  assert.match(mappingScript, /保存映射/)
+  assert.match(mappingScript, /本机目标路径/)
+  assert.match(mappingScript, /prefillTargetPath/)
+  assert.match(mappingScript, /纳入热备映射/)
+  assert.match(mappingScript, /excludedWorkspaceIds/)
+
+  const saveResponse = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { w1: existingA, w2: existingB } }),
+  })
+  const saved = await saveResponse.json()
+  assert.equal(saveResponse.status, 200, JSON.stringify(saved))
+  assert.equal(saved.saved, true)
+  assert.equal(saved.pathMapping.configExists, true)
+  assert.equal(saved.pathMapping.summary.mappedCount, 2)
+  assert.equal(saved.pathMapping.workspaces.every(item => item.mode === 'mapped'), true)
+  assert.equal(saved.workspacePreview.ok, true)
+  assert.equal(saved.workspacePreview.summary.totalWorkspaces, 2)
+  assert.equal(saved.workspacePreview.summary.mappedWorkspaces, 2)
+  const configFile = JSON.parse(await readFile(path.join(stateDir, 'path-mapping.json'), 'utf8'))
+  assert.equal(configFile.schema, 'dsh-warm-standby/path-mapping@1')
+  assert.equal(configFile.entries.length, 2)
+  assert.equal(configFile.entries.find(entry => entry.workspaceId === 'w1').targetPath, existingA)
+
+  const excludedResponse = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      mappings: { w1: existingA, w2: existingB },
+      excludedWorkspaceIds: ['w2'],
+    }),
+  })
+  const excluded = await excludedResponse.json()
+  assert.equal(excludedResponse.status, 200, JSON.stringify(excluded))
+  assert.equal(excluded.pathMapping.summary.mappedCount, 1)
+  assert.equal(excluded.pathMapping.summary.excludedCount, 1)
+  assert.equal(excluded.pathMapping.summary.unresolvedCount, 0)
+  assert.equal(excluded.pathMapping.workspaces.find(item => item.workspaceId === 'w2').mode, 'excluded')
+  assert.equal(excluded.workspacePreview.ok, true)
+  assert.equal(excluded.workspacePreview.summary.mappedWorkspaces, 1)
+  assert.equal(excluded.workspacePreview.summary.excludedWorkspaces, 1)
+  assert.equal(excluded.workspacePreview.summary.unresolvedWorkspaces, 0)
+  const excludedConfig = JSON.parse(await readFile(path.join(stateDir, 'path-mapping.json'), 'utf8'))
+  assert.equal(excludedConfig.entries.find(entry => entry.workspaceId === 'w2').excluded, true)
+  assert.equal(excludedConfig.entries.find(entry => entry.workspaceId === 'w1').excluded, false)
+
+  const unknownExcluded = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { w1: existingA, w2: existingB }, excludedWorkspaceIds: ['nope'] }),
+  })
+  assert.equal(unknownExcluded.status, 400)
+  assert.equal((await unknownExcluded.json()).error, 'path_mapping_unknown_workspace')
+
+  const badExcluded = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { w1: existingA, w2: existingB }, excludedWorkspaceIds: 'w2' }),
+  })
+  assert.equal(badExcluded.status, 400)
+  assert.equal((await badExcluded.json()).error, 'path_mapping_invalid')
+
+  const relative = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { w1: 'relative\\path' } }),
+  })
+  assert.equal(relative.status, 400)
+  assert.equal((await relative.json()).error, 'path_mapping_relative_target')
+
+  const unknown = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { 'not-a-workspace': existingA } }),
+  })
+  assert.equal(unknown.status, 400)
+  assert.equal((await unknown.json()).error, 'path_mapping_unknown_workspace')
+
+  const wrongType = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'text/plain' },
+    body: JSON.stringify({ mappings: {} }),
+  })
+  assert.equal(wrongType.status, 415)
+
+  const wrongMethod = await fetch(`${baseUrl}/api/target/path-mapping`, { method: 'POST' })
+  assert.equal(wrongMethod.status, 405)
+  assert.equal(wrongMethod.headers.get('allow'), 'GET, PUT')
+  assert.equal((await fetch(`${baseUrl}/api/target/path-mapping`, { method: 'DELETE' })).status, 405)
+})

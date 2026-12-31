@@ -1,0 +1,328 @@
+# 运维指南
+
+本指南面向实际部署和日常使用。开始前请先阅读 [README](../README.md) 的“安全边界”，并确认两台主机、应用状态目录和两端 DSH 数据目录都在你控制的同一信任边界内。
+
+> 所有示例中的盘符、目录、地址、工作区名称与 DSH 可执行文件路径均为占位符。不要将真实地址、密钥、工作区名或凭证提交到仓库或公开问题中。
+
+## 1. 部署前检查
+
+准备两台 Windows 主机：
+
+- **源机**：当前运行 DSH 的工作机；安装本项目与 Node.js 22.15+。
+- **待命机**：接收同步的机器；同样安装 Node.js 22.15+ 和兼容版本的 DSH。理想情况下，源机与待命机的 DSH 插件与模型 Provider 配置保持一致。
+- 在待命机准备独立的 DSH 数据目录（下称“目标 DSH 数据目录”）和 DSH 可执行文件。待命期间目标 DSH 应保持停止。
+- 在源机准备共享连接密钥，在两端分别准备独立的应用状态目录。状态、暂存、备份目录不要放在活动 DSH 数据目录内部。
+- 确保源机可以访问待命机的加密接收端口（默认 TCP 43170）。源端和目标端 UI 均只在本机回环地址监听。
+- 计划磁盘空间：目标暂存会保存 DSH 数据和 Profile 插件投影；工作区文件默认完整镜像，可能远大于源端项目本身（包括依赖、缓存、构建产物与 `.git`）。
+
+本项目不内置系统服务安装器、自动定时同步器或系统防火墙配置。需要常驻或周期执行时，由操作者用现有 Windows 服务/计划任务机制托管命令，并自行处理日志与失败告警；不要用计划任务在无人确认时执行激活或回切。
+
+## 2. 获取、检查与安装命令
+
+```powershell
+git clone <仓库地址> dsh-warm-standby
+Set-Location dsh-warm-standby
+node --version
+node src/cli.js version
+node src/cli.js help
+node --test
+```
+
+项目没有运行时 npm 依赖，无需构建。若希望使用短命令：
+
+```powershell
+npm link
+dsh-warm-standby help
+```
+
+`npm link` 会创建全局命令 `dsh-warm-standby`；若本机不便于全局链接，始终可以使用 `node src/cli.js <命令>`。各命令的完整选项以 `<命令> --help` 为准：
+
+```powershell
+node src/cli.js source --help
+node src/cli.js target --help
+node src/cli.js activate --help
+node src/cli.js failback --help
+node src/cli.js backfill --help
+```
+
+## 3. 连接密钥
+
+在源机生成一次，并在首次部署时安全复制到待命机：
+
+```powershell
+New-Item -ItemType Directory -Force -Path D:\dsh-standby | Out-Null
+node src/cli.js keygen D:\dsh-standby\link-key.txt
+```
+
+- 文件内容为随机 32 字节；`keygen` 只打印文件路径，不打印内容。
+- 通过受控介质或加密通道复制；两端使用同一个密钥文件。
+- 用 NTFS 权限限制为运行应用/目标接收端的账号可读，不要放入 OneDrive 等网盘同步目录、Git 仓库或工作区镜像。可用 `icacls` 按本机账号收紧权限。
+- 丢失或疑似泄露时：停止两端应用，重新生成密钥并按同样方式部署到两端，再重启。不要在运行期间替换密钥文件。
+- 界面的 `--link-key-file` 选项与 `DSH_STANDBY_LINK_KEY_FILE` 环境变量必须让两端指向同一份密钥内容。
+
+## 4. 启动目标接收端
+
+在待命机执行（路径按实际替换）：
+
+```powershell
+node src/cli.js target `
+  --host 0.0.0.0 --port 43170 `
+  --state-dir D:\dsh-standby\target-state `
+  --staging-dir D:\dsh-standby\target-staging `
+  --link-key-file D:\dsh-standby\link-key.txt `
+  --dsh-home D:\dsh-target-home `
+  --dsh-executable "C:\Program Files\DSH\DeepSeek Harness.exe"
+```
+
+说明：
+
+- `--host` 是加密链路的监听地址。默认 `127.0.0.1` 只能同机访问；跨机时必须指定实际网卡地址或 `0.0.0.0`。没有 TLS 证书/口令登录替代方案，链路安全依赖预共享密钥；务必仅在受信网络开放 43170。
+- `--dsh-home` 是待命机的 DSH 数据目录，`--dsh-executable` 是待命机 DSH 可执行文件。两者用于预检、版本/Profile/路径核对，不会启动 DSH。未配置时预检会阻断。
+- 目标端 UI 默认 `127.0.0.1:43171`，只允许回环地址，可用 `--ui-port` 调整、`--ui-host` 指定回环地址、`--no-ui` 关闭。
+- 目标角色初始为 `standby/owner=source/代次 1`（在无历史状态的首次启动时初始化；已有历史产物但缺少角色文件时拒绝重建）。
+- 目标接收端只应在受控网络运行；暴露到公网或给不可信主机访问密钥都会削弱安全边界。
+- 目标端状态目录和暂存目录应位于活动 DSH 数据目录之外；用界面“热备目录配置”或 `paths.json` 修改目录后需重启目标进程才生效。
+
+可选的入站防火墙示意（按实际源机地址收紧，需管理员权限）：
+
+```powershell
+New-NetFirewallRule -DisplayName "dsh-warm-standby link" -Direction Inbound `
+  -Protocol TCP -LocalPort 43170 -RemoteAddress <源机地址> -Action Allow
+```
+
+## 5. 启动源端应用
+
+在源机执行：
+
+```powershell
+node src/cli.js source `
+  --dsh-home D:\dsh-source-home `
+  --state-dir D:\dsh-standby\source-state `
+  --peer-url http://<待命机地址>:43170 `
+  --link-key-file D:\dsh-standby\link-key.txt `
+  --port 43160
+```
+
+- 源端 UI 只监听 `127.0.0.1`/`localhost`/`::1`（默认 43160）。
+- `--profile`、`--profile-dir` 可指定 DSH Profile；未指定时按应用默认与环境变量解析。
+- 未显式传入的目录、地址与密钥会读取 `DSH_STANDBY_*` 环境变量或应用默认值；激活 CLI 使用 `--state-dir`、`--peer-url`、`--link-key-file`。
+- 源端启动时会读取本机 `role-state.json` 并实时 ping 目标端核对。对端不可达时保留本机持久化角色但显示无法核对；角色不一致时允许查看状态，写入继续被拒绝。
+- 若状态目录存在历史操作产物却缺少 `role-state.json`，应用会拒绝启动/写入，见“故障排查”。
+
+首次端到端检查：源端顶部角色条应同时显示本机 `源端 · 活动写者`、对端 `目标端 · 待命` 与一致的代次；目标端界面显示 `standby`。
+
+## 6. 目标端配置
+
+### 6.1 路径映射
+
+打开 `http://127.0.0.1:43171/mapping`（在待命机本机浏览器）：
+
+- 每个源端工作区按工作区 ID 单独配置“本机目标路径”和“纳入热备映射”。同名工作区不会自动合并。
+- 目标路径必须是绝对路径。目标端已存在同源路径时可留空按同路径处理；否则输入框会预填源端路径供修改。
+- 纳入前先创建目标工作区目录（空目录即可），否则预检/落盘计划会因目标根目录缺失而阻断。
+- 排除某个工作区后，其登记、会话与工作区文件不进入目标端；默认工作区和全部工作区不能被排除。若被排除会话与纳入会话有父子关系，预检会阻断。
+- 保存后必须重新运行源端激活预检；未保存的编辑不参与预检/写入。
+
+### 6.2 Provider 与凭据
+
+源端与目标端的 DSH 模型 Provider 配置需要分别维护：
+
+- Profile 插件投影同步不包含 `cordis.yml`/`cordis.patch.yml` 等配置。若源端 `providers` 中有目标端缺少的模型 Provider，需在目标端 Profile 配置中手工补齐同样的 Provider 定义和 `apiKeyEnv` 引用。
+- 目标端 `.credentials.yaml` 中的对应引用与真实 Key 也需在本机按安全流程配置。应用不会复制 DeepSeek 登录 grant、模型 API Key、浏览器会话或 IM 机器人凭据；凭据同步当前不可用。
+- Provider 名称、`apiKeyEnv` 和 base URL 是配置信息；Key 值不要写入文档、工单、聊天或提交。
+- 补齐后重新运行源端预检，直到不再出现 `target_model_provider_unavailable` 或目标凭据相关阻断。
+
+### 6.3 热备目录
+
+两端界面都提供“热备目录配置”卡片，或直接维护 `<状态目录>/paths.json`：
+
+- 源端：`logsDir`。
+- 目标端：`stagingDir`、`stagingBatchesDir`、`logsDir`、`profileStagingDir`、`workspaceFilesStagingDir`、`activationPreviewDir`、`activationBackupsDir`。
+- 路径必须为绝对路径，不能是盘符根，不能相同或互相包含。命令行/环境指定 `stagingDir` 优先于配置文件。
+- 修改后需重启对应应用生效；已有数据不会自动迁移。建议在开始同步前完成规划。
+
+## 7. 日常暖备同步
+
+应用不包含后台自动同步循环；由操作者或外部调度按需触发。目标 DSH 应在整个待命期间保持停止，且目标工作区和 DSH 数据目录不应被其他写入者使用。
+
+在源端界面按 01–07 阶段操作，最小流程：
+
+1. **生成清单**：只读扫描会话、附件和 `workspace.json`；首轮会校验附件内容哈希，可能较慢。
+2. **基线与增量**（可选）：记录已验证清单为基线，之后查看会话/附件/工作区/Profile 变化。基线只是本机参考，不替代暂存。
+3. **同步到目标暂存**：把 DSH 暂存差异经链路发送并提交到待命机。
+4. **同步 Profile 插件**：发送 Profile 插件投影到目标暂存，不安装到活动 Profile。
+5. **盘点工作区文件**：只读扫描各工作区，确认纳入工作区与是否勾选顶层 `_work`；点击同步把选中的完整镜像发送到目标暂存。
+6. **执行激活预检**：刷新只读清单并检查角色、目标 DSH 进程、Profile、路径映射、`workspace.json`、凭据差异、交互会话、磁盘与工作区文件暂存指纹。处理所有阻断项后再继续。
+
+说明：
+
+- 工作区文件默认完整镜像，包括 `.git`、依赖、构建产物以及 `.env*`、私钥等文件。确认两端处于同一信任边界，并保护目标暂存/备份目录。
+- 暂存同步不会写目标活动工作区或活动 DSH；目标端的“应用工作区文件”和“应用目标 DSH 数据”按钮属于激活写入步骤，不要在日常同步时使用。
+- 同步会读取并哈希选中文件；源端持续写入时可能得到某个时点的快照。激活前必须在停止写入后执行最终同步与确认。
+- 源端删除的会话/显示名别名会从目标暂存移除；工作区目标目录中不在源端清单里的文件不会被自动删除；目标暂存孤立附件对象不会自动回收。
+- 状态目录中的 `logs/activity.jsonl` 可用于追查操作；界面可查看最近日志（最多按接口上限返回）。日志不记录密钥或文件正文。
+
+## 8. 激活检查清单
+
+激活会使待命机成为唯一活动写者。不要跳过以下检查。
+
+### 激活前
+
+- [ ] 源端 DSH 已完全退出，所有 Agent、后台任务、定时任务、IM/CUA 写入都已停止；仅保留独立运行的应用或使用激活 CLI。
+- [ ] 待命机目标 DSH 进程数为 0，没有其他进程在写目标 DSH 数据或目标工作区。
+- [ ] 目标路径映射已保存并复核；目标工作区目录存在；排除项符合预期。
+- [ ] 目标端模型 Provider 与凭据引用已补齐；预检无阻断项。
+- [ ] 工作区文件按预期勾选并已同步；`_work` 若需要请显式勾选，否则保持排除。
+- [ ] 已在目标端界面手动点击“创建激活前备份”；备份记录有效且目标 DSH 保持停止。源端“执行激活准备”不会自动创建这份备份。
+- [ ] 目标端磁盘空间足够容纳备份与写入。
+- [ ] 已理解自动化不会启动目标 DSH；目标桌面可以手动启动并验证。
+- [ ] 已考虑正在运行的源端激活执行器：界面执行器不会自动停源；只有独立 CLI 的 `--stop-source` 会停源，且必须在独立终端内运行。
+
+### 目标端激活前备份
+
+在待命机本机打开目标端界面，在目标 DSH 完全停止时点击“创建激活前备份”。它会：
+
+1. 把目标活动 `sessions/`、`attachments/`、`storages/workspace.json` 与活动 Profile 复制到 `<目标状态目录>/activation-backups/dsh-<时间戳>/`；
+2. 排除 `.credentials*`、`.env*`、`Cookies` 等名称以及不相关的聊天/cache 目录；
+3. 写入 `activation-backup.json` 记录备份时间、名称、Profile 与文件/字节统计。
+
+备份不由“执行激活准备”自动创建，必须在目标端界面单独执行。工作区文件的覆盖前备份也独立于这份激活前备份，在目标端“应用工作区文件”时生成。备份不包含 `.credentials*`、`.env*`、`Cookies` 等内容，只覆盖激活会替换的目标活动数据，不等于整机备份。目标端状态目录中的备份与归档必须受到与活动数据同等的访问保护。
+
+### 生成确认
+
+在源端界面点击“执行激活准备（最终同步）”。它会：
+
+1. 最终暂存同步、Profile 插件同步、工作区文件增量同步；
+2. 重新生成工作区文件清单指纹（不含时间戳）并请求目标只读预检；
+3. 若无阻断项，写出 `activation-confirmation.json`（默认 15 分钟有效，最多 60 分钟）。
+
+确认不写目标活动数据、不翻转角色，也不创建目标端激活前备份。确认过期、源端数据变化或目标配置变化后，需要重新准备；如果目标暂存/Profile/工作区文件指纹或角色发生变化，旧确认会失效或被目标写入门禁拒绝。
+
+### 执行方式
+
+**A. 界面完整激活**：源端 06 阶段点击执行器按钮，确认后运行完整流程。它不会自动停止源端 DSH；如果源端 DSH 仍在运行会拒绝。
+
+**B. 独立 CLI 完整激活**：
+
+```powershell
+node src/cli.js activate --confirm `
+  --state-dir D:\dsh-standby\source-state `
+  --peer-url http://<待命机地址>:43170 `
+  --link-key-file D:\dsh-standby\link-key.txt
+```
+
+若要从独立终端停源（必须确认终端不位于 DSH 进程树内）：
+
+```powershell
+node src/cli.js activate --confirm --stop-source `
+  --state-dir D:\dsh-standby\source-state `
+  --peer-url http://<待命机地址>:43170 `
+  --link-key-file D:\dsh-standby\link-key.txt
+```
+
+`--stop-source` 会先检查源端 DSH 写入安静（默认观察 5 秒），再调用 PowerShell 关闭/终止本机所有 DSH 进程并等待进程数为 0，然后写栅栏。它可能中断未保存工作，必须在操作者可控的维护窗口使用；`--drain-ms 0` 会显式跳过安静窗口，**不推荐**。写入安静检查只观察 DSH 元数据，不扫描工作区，不能证明没有写入任务。
+
+**C. 只写入、不翻转**：
+
+```powershell
+node src/cli.js activate --confirm --write-only `
+  --state-dir D:\dsh-standby\source-state `
+  --peer-url http://<待命机地址>:43170 `
+  --link-key-file D:\dsh-standby\link-key.txt
+```
+
+或在源端界面点击“仅写入目标数据（不翻转所有权）”。完成后：
+
+- 源端：`fenced/owner=source`，目标端：`standby/owner=source`；
+- 目标工作区文件和目标 DSH 数据已写入，所有权未翻转；
+- 目标 DSH 必须保持停止，直到完成后续声明。
+
+确认仍有效时，在源端界面点击“单步：完成所有权翻转”。如果确认已过期或目标状态改变，先查清状态，不要通过手工编辑角色文件绕过门禁。
+
+**D. 分步操作**：先“单步：进入写栅栏”（只改源端角色），再由独立流程写入目标，最后“单步：完成所有权翻转”。也可以使用目标端界面的写入按钮，但它们不会自动写栅栏或翻转所有权，需自行保证源端已停止写入。
+
+### 激活后验证
+
+1. 成功后两端角色应为：源端 `fenced/owner=target`、目标端 `active/owner=target`，代次一致增加 1。
+2. 在待命机交互式桌面手动启动目标 DSH；应用不会代为启动。
+3. 验证目标 DSH 可用、关键会话存在且有正确标题、工作区路径映射有效、文件存在。会话标题投影回填为 best-effort；必要时用 `backfill` 命令补缺失缓存。
+4. 验证完成前不要重启源端 DSH 或恢复任何源端写入任务。源端应持续隔离。
+5. 目标 DSH 成功运行后再安排后续备份与监控。目标写入是单向的：源端不会自动获得目标端新产生的工作区或会话数据。
+
+### 失败处理
+
+- 执行器在 `activation-run.json` 记录每一步状态、时间、错误码与 `mode`/`ownershipFlipped`。先读取该文件和两端 `role-state.json`，再决定下一步。
+- 源端写栅栏或目标数据写入失败时，不会自动把源端恢复为 `active`。目标是保证不出现双写者；不要通过启动源端 DSH 来“恢复服务”。
+- 校验失败、目标 DSH 运行、备份缺失、会话阻断等应在修复原因后重试。已有源端 `fenced/owner=source` 且确认仍有效时，可按运行记录从未完成步骤继续；确认过期则需按当前状态重新准备或走正式回切/恢复流程。
+- 若目标声明失败，源端应保持 `fenced/owner=source`、目标保持 `standby`；检查目标备份和 apply 记录后，可在确认有效时重试“完成所有权翻转”。
+- 不要手工编辑 `role-state.json`、`activation-run.json` 或备份文件来绕过检查；这可能导致双写者或不可恢复的目标数据覆盖。需要恢复角色时，使用正式回切流程或离线调查。
+
+## 9. 回切
+
+目标端运行一段时间后，如需把活动写者迁回源端：
+
+1. 在待命机完全退出目标 DSH，停止目标机上的所有 Agent、任务与写入。回切要求目标 DSH 进程数为 0。
+2. 确认源端 DSH 仍停止，源端角色为 `fenced/owner=target`，目标端为 `active/owner=target` 且两端代次、activationId 一致。
+3. 在源端执行：
+
+```powershell
+node src/cli.js failback --confirm `
+  --state-dir D:\dsh-standby\source-state `
+  --peer-url http://<待命机地址>:43170 `
+  --link-key-file D:\dsh-standby\link-key.txt
+```
+
+4. 成功后源端为 `active/owner=source`、目标端为 `standby/owner=source`，代次再 +1。随后在源端桌面手动启动源端 DSH 并验证数据。
+5. 目标端旧的激活备份与工作区/DSH apply 记录会移入 `<目标状态目录>/role-failback/<时间戳>/`。若之后再次激活，需要重新创建激活前备份并重新执行目标写入。
+6. 回切**不会**把目标端在活动期间产生的数据自动同步回源端，也**不会**停止或启动任何 DSH。需要保留目标端新数据时，应先按变更处理流程评估并手工导出；不要假设回切等于反向同步。
+
+回切过程中目标端降级失败时，源端会恢复原 `fenced/owner=target`；修复目标端问题后再重试。
+
+## 10. 会话标题投影回填
+
+正常目标 DSH 数据应用后会自动尝试回填缺少的标题投影缓存。需要单独维护时，在待命机执行：
+
+```powershell
+node src/cli.js backfill --confirm --dsh-home D:\dsh-target-home
+```
+
+- 要求目标 DSH 进程数为 0；只扫描会话并写入缺失的 `<dsh-home>/storages/session_projcache/sessions/<会话ID>.json`。
+- 已有缓存不覆盖；不会修改会话日志、工作区或角色状态。
+- 分叉会话必须能从日志 `session/end-seed { inherited: true }` 标记确定继承边界，否则跳过；空会话可能继续显示“未命名”。
+- 如果目标 DSH 运行中，先退出再执行；不要通过关闭进程的方式强行回填。
+
+## 11. 状态、备份与升级
+
+- `role-state.json`、`activation-confirmation.json`、`activation-run.json`、目标备份/apply 记录都是安全状态，不应跨主机随意复制。
+- 保护状态目录、密钥、暂存、备份与日志的文件系统权限；完整镜像可能包含工作区中的敏感文件，即使 DSH 凭据本身没有同步。
+- 升级本项目代码前，先停止源端/目标端应用进程（无需为升级而停止正在运行的源端 DSH，但不要在写栅栏/激活期间升级）。重启应用后核对角色与预检。
+- 升级 DSH 前，先在隔离环境或非活动目标端确认会话日志、`workspace.json` 与投影缓存格式仍兼容；DSH 内部格式变化可能影响对齐与标题回填。
+- 修改 `paths.json` 后重启对应进程；旧目录数据不会自动迁移。需要扩容/换盘时，先规划并手工迁移，再更新配置并验证读取。
+- 项目版本与许可证变更见 [变更记录](../CHANGELOG.md)；许可证见 [LICENSE](../LICENSE)。
+
+## 12. 故障排查
+
+| 现象/错误码 | 常见原因 | 处理 |
+| --- | --- | --- |
+| 链路 `link_auth_failed`、无法连接目标 | 密钥不一致、目标未启动、`--host` 仍为回环、防火墙拦截 | 核对两端密钥文件与路径；确认目标监听地址/端口和源机能访问的地址；开放受限入站；重启两端。 |
+| `role_state_missing_with_existing_state` 或启动被拒绝 | `role-state.json` 丢失，但状态目录有暂存/备份/日志等历史产物 | 不要删除状态目录后重来。恢复该端角色状态备份，或离线调查生成原因；不要手工伪造角色。 |
+| 启动角色核对失败/双端角色不一致 | 两端处在不同代次/状态、一侧状态文件被替换或旧状态未清理 | 核对两侧当前角色，先停止所有写入和 DSH；保持单写者，按正式流程恢复到一致角色。 |
+| `target_dsh_running` | 待命机 DSH 或相关任务仍在运行 | 退出目标 DSH 与所有写入任务，确认进程数为 0 后重试。 |
+| `target_dsh_home_unconfigured` / `target_dsh_executable_unconfigured` / `target_dsh_home_missing` / `target_dsh_executable_missing` | 目标接收端未配置或路径无效 | 用正确参数重启目标接收端，或更新计划任务参数；核对目标 DSH 可执行文件与数据目录。 |
+| `target_workspace_mapping_missing`、`target_workspace_target_path_missing` | 未保存路径映射或目标目录不存在 | 在目标 `/mapping` 配置并保存；创建目标根目录；重新预检。 |
+| `target_workspace_mapping_excluded`、`target_session_orphan_excluded`、`target_session_workspace_excluded` | 排除工作区、未挂接会话或已排除工作区会话 | 属于预期提示；确认排除范围正确即可。 |
+| `target_session_excluded_linked` | 被排除会话与纳入会话有父子关系 | 不应静默排除。纳入相应工作区或先明确处理关联会话，再重新预检。 |
+| `target_model_provider_unavailable`、目标凭据相关阻断 | 目标端缺 Provider 配置与 `.credentials.yaml` 引用 | 在目标端手工补齐 Provider 和对应引用/密钥（不要从源端明文复制）；重做预检与准备。 |
+| `target_profile_mismatch`、`target_profile_staging_mismatch`、`target_active_profile_pending_install` | 目标活动 Profile 或暂存 Profile 不一致 | 在源端重新同步 Profile 插件；在目标端停止 DSH 后执行“备份并安装暂存 Profile”；重做预检。 |
+| `workspace_files_not_synced` | 工作区文件未同步或清单指纹变化 | 在源端重新盘点并同步（选择与预检一致的 `_work`/排除项），再执行激活准备。 |
+| `profile_local_dependency_unsupported` | Profile 含 `link:`/`file:` 本地依赖 | 改用可分发依赖或移除该插件；应用不会同步本地路径依赖。 |
+| 激活确认过期或被拒绝 | 超过有效期、清单/暂存/Profile 指纹变化、角色变化 | 重新执行激活准备生成新确认；不要手工修改过期时间。 |
+| 目标数据应用失败 | 路径阻断、会话/workspace 格式问题、磁盘空间、目标写入/切换失败 | 查看 `activation-apply-run.json`、目标日志与 `activation/apply` 目录；修复后重试。不要启动目标 DSH，也不要启动源端 DSH。 |
+| 目标声明失败、激活后仍待命 | 目标备份/apply 记录缺失或 schema 不符、目标 DSH 运行、代次/activationId 不符 | 查看目标角色、备份记录与执行器失败步骤；确认仍有效时重试声明；若源端保持 fenced 且确认已过期，先制定恢复/回切方案。 |
+| 回切被拒绝 | 源端不是 `fenced/owner=target`、目标不是 `active/owner=target`、目标 DSH 未停止或记录不一致 | 确认当前角色与目标进程；仅在真正需要回切时按指南停止目标写入后重试。 |
+| 目标会话显示“未命名” | 缺少标题投影缓存、空会话、分叉继承边界不明或 DSH 版本差异 | 停止目标 DSH 后运行 `backfill`；空会话本身可能没有标题；不要直接修改会话日志。 |
+| 端口被占用 | 已有应用实例或端口冲突 | 仅停止本项目对应实例，或用 `--port`/`--ui-port` 更换端口；不要终止未知进程。 |
+
+排查时优先查看：两端 `role-state.json`、源端 `activation-confirmation.json` 与 `activation-run.json`、目标 `workspace-files-apply-run.json`/`activation-apply-run.json`、两端活动日志，以及源端激活预检的阻断项。公开报告问题前，请将所有本地路径、主机名、地址、工作区名和凭据替换为占位符。
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
