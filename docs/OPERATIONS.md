@@ -10,12 +10,17 @@
 
 - **源机**：当前运行 DSH 的工作机；安装本项目与 Node.js 22.15+。
 - **待命机**：接收同步的机器；同样安装 Node.js 22.15+ 和兼容版本的 DSH。理想情况下，源机与待命机的 DSH 插件与模型 Provider 配置保持一致。
+- 两端处于同一局域网/网段，且 Windows 防火墙允许接收：
+  - UDP `43172`：配对邀请发现（两端）；
+  - TCP `43173`：目标端临时配对服务（仅向导运行期间）；
+  - TCP `43170`：目标端正常接收端（配对完成后）；
+  - TCP `43160` / `43171`：本机源端/目标端界面，只在本机回环地址监听。
+- 在两端准备独立的应用状态目录。状态、暂存、备份目录不要放在活动 DSH 数据目录内部。
 - 在待命机准备独立的 DSH 数据目录（下称“目标 DSH 数据目录”）和 DSH 可执行文件。待命期间目标 DSH 应保持停止。
-- 在源机准备共享连接密钥，在两端分别准备独立的应用状态目录。状态、暂存、备份目录不要放在活动 DSH 数据目录内部。
-- 确保源机可以访问待命机的加密接收端口（默认 TCP 43170）。源端和目标端 UI 均只在本机回环地址监听。
+- 首次配对由向导自动生成连接密钥，不再需要预先手工拷贝密钥文件。若局域网发现被网络环境阻断，仍可使用第 5 节的手动密钥方式。
 - 计划磁盘空间：目标暂存会保存 DSH 数据和 Profile 插件投影；工作区文件默认完整镜像，可能远大于源端项目本身（包括依赖、缓存、构建产物与 `.git`）。
 
-本项目不内置系统服务安装器、自动定时同步器或系统防火墙配置。需要常驻或周期执行时，由操作者用现有 Windows 服务/计划任务机制托管命令，并自行处理日志与失败告警；不要用计划任务在无人确认时执行激活或回切。
+本项目不内置系统服务安装器、自动定时同步器或系统防火墙配置。需要常驻或周期执行时，由操作者用现有 Windows 服务/计划任务机制托管命令，并自行处理日志与失败告警；不要用计划任务在无人确认时执行激活或回切。配对向导需要操作者手动开始广播并人工核对验证码，不能被计划任务自动完成。
 
 ## 2. 获取、检查与安装命令
 
@@ -40,12 +45,95 @@ dsh-warm-standby help
 ```powershell
 node src/cli.js source --help
 node src/cli.js target --help
+node src/cli.js setup --help
 node src/cli.js activate --help
 node src/cli.js failback --help
 node src/cli.js backfill --help
 ```
 
-## 3. 连接密钥
+在两端安装桌面入口（`node.exe` 不在系统 PATH 时加 `-NodePath "<node.exe 的完整路径>"`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-desktop-entry.ps1
+```
+
+常用选项：`-StateDir "<目录>"` 指定状态目录（默认 `%LOCALAPPDATA%\dsh-warm-standby`）；`-IncludeRepairShortcut` 额外创建“DSH 独立暖备（重新配对）”快捷方式；`-StartMenu` 同时创建开始菜单入口；`-Force` 覆盖同名快捷方式。脚本只创建指向本机 `node.exe` 与 `src/launcher.js` 的 `.lnk` 文件，不会启动应用或修改状态。
+
+## 3. 首次配对（单桌面入口）
+
+首次部署推荐全部通过桌面入口完成；不需要手工复制密钥或拼接启动参数。
+
+### 3.1 全新终端配对
+
+1. 在两端分别双击 **DSH 独立暖备**（或执行 `node src/cli.js setup --state-dir "<状态目录>"`）。状态目录没有 `setup.json`、也没有 `role-state.json` 时，入口会打开一个临时配对服务，并在控制台打印仅回环可访问的向导地址（默认自动打开浏览器）。
+2. 选择本机角色：正在使用 DSH 的电脑选 **源端**，用来接管的待命机选 **目标端**。填写显示名称和本机 DSH 数据目录；目标端可填写 DSH 可执行文件（自动检测不到时手工填写完整路径）。
+3. 两端都点击 **开始广播配对邀请**。广播最长 300 秒后自动停止；源端发出配对请求、目标端接受请求后，该端也会主动停止广播。拒绝、取消或超时后需要重新开始广播。期间不要刷新页面或关闭窗口。
+4. 源端在候选列表中点击正确目标端的 **选择并请求配对**。候选会显示显示名称、角色、IP、邀请编号，以及“全新终端/历史终端”标记；历史终端还会显示角色状态和代次。
+5. 目标端在“收到的配对请求”中核对来源地址与显示名称、终端类型和角色状态，然后与源端屏幕核对一次性验证码（格式 `XXXX-XXXX`）。完全一致后点击 **接受并继续**。
+6. 源端看到目标端已接受后，再次核对验证码，点击 **验证码一致，确认配对**。
+7. 两端自动写入 `setup.json` 与 `pairing-link-key.txt`（全新终端还会写入初始 `role-state.json`），随后启动对应角色并打开正常界面：源端 `http://127.0.0.1:43160/`、目标端 `http://127.0.0.1:43171/`。目标端临时配对服务最多保留 60 秒用于接收丢失的最终确认，之后自动停止；正常应用继续运行。
+
+配对完成后，再双击桌面入口会直接启动已配对角色并打开对应界面；如果该界面端口上已有实例在运行，则只打开现有界面。
+
+只接受你认识的终端；验证码必须两端肉眼核对一致。广播期间，同一局域网内的其他主机可以看到配对邀请（但不含连接密钥），因此不要在不信任的网络中开始广播。向导生成的验证码和邀请不写入活动日志。
+
+### 3.2 防火墙
+
+按实际对端地址收紧（需管理员权限）。目标端的临时配对端口只在向导期间需要开放：
+
+```powershell
+New-NetFirewallRule -DisplayName "dsh-warm-standby pairing discovery" -Direction Inbound `
+  -Protocol UDP -LocalPort 43172 -RemoteAddress <对端地址> -Action Allow
+New-NetFirewallRule -DisplayName "dsh-warm-standby pairing endpoint" -Direction Inbound `
+  -Protocol TCP -LocalPort 43173 -RemoteAddress <对端地址> -Action Allow
+New-NetFirewallRule -DisplayName "dsh-warm-standby link" -Direction Inbound `
+  -Protocol TCP -LocalPort 43170 -RemoteAddress <对端地址> -Action Allow
+```
+
+Wi-Fi 的 AP 隔离、访客网络或 VLAN 也可能阻断广播，此时改用第 5 节的手动密钥方式。
+
+### 3.3 历史终端与全新终端
+
+“历史终端”是指本机状态目录中已有 `role-state.json` 的终端（可能还保留旧的 `setup.json` 或手动启动配置）。普通入口不会自动覆盖它：没有 `setup.json` 但有 `role-state.json` 且未加 `--pair-existing` 时，入口会拒绝并给出提示。历史终端必须显式进入重新配对：
+
+```powershell
+# 先关闭本机正在运行的暖备应用窗口，再执行
+node src/cli.js setup --pair-existing --state-dir "<历史终端状态目录>"
+```
+
+也可在安装时加 `-IncludeRepairShortcut`，使用“DSH 独立暖备（重新配对）”快捷方式（内部即带 `--pair-existing`）。进入历史终端配对时，向导会显示固定的本机角色、历史角色状态/代次和“重新配对会替换旧对端与连接密钥”的警告。本机旧应用仍在运行（旧界面健康检查有响应）时，入口会拒绝进入，要求先关闭旧应用窗口。
+
+支持的组合与阻断规则见 [README 的“历史终端与全新终端”](../README.md#历史终端与全新终端)。要点：
+
+- 历史源端必须是 `active/owner=source`，才能与全新目标端配对；全新目标端按历史源端的代次写入初始待命基线。
+- 历史目标端必须是 `standby/owner=source`，才能与全新源端配对；全新源端按历史目标端的代次写入初始活动基线。
+- 两端都是历史终端时，现有角色状态必须已经构成合法的单写者角色对；否则阻断。
+- 历史终端的 `role-state.json` 在重新配对中保持不变；只有全新终端会写入角色基线种子。不合规的状态不会被自动重置或修复。
+
+### 3.4 从旧的手动配置迁移
+
+如果两端原本使用旧的命令行/脚本手动配对：
+
+1. 先关闭两侧旧的暖备应用窗口，并确认目标 DSH 保持停止。
+2. 分别在源端和目标端用 `--pair-existing --state-dir "<各自旧状态目录>"` 进入历史终端配对。
+3. 按 3.1 的步骤互相发现、核对验证码并确认。
+4. 成功后改用新的桌面入口启动。旧的手动启动命令不会自动更新，不要再使用旧参数启动（否则可能仍使用旧密钥或旧端口）。
+5. 目标端的 DSH 可执行文件和数据目录与默认值不同时，在历史终端向导中填写正确路径。
+
+历史终端重新配对会替换旧对端关系和连接密钥；执行前请确认旧对端已停止写入或不再使用。配对向导不会停止源端 DSH、启动目标 DSH 或改变所有权。
+
+## 4. 正常启动与再次配对
+
+- 双击桌面入口，或在终端执行 `node src/cli.js setup --state-dir "<状态目录>"`。
+- 已有 `setup.json` 时直接启动对应角色；界面端口已有实例时只打开现有界面。
+- 需要更换对端、重新生成连接密钥时，使用上面的 `--pair-existing` 流程；不要手工编辑 `setup.json` 或复制角色状态文件。
+- `--no-open` 只打印地址、不自动打开浏览器，供诊断或自动化使用；自动化可设置 `DSH_STANDBY_NO_PAUSE=1` 避免退出时暂停等待。
+
+## 5. 手动密钥方式（高级/兜底）
+
+局域网发现不可用或需要脚本自动化时，仍可使用原来的手动方式。它不受配对向导影响，但需要操作者自行管理密钥和启动参数。
+
+### 5.1 连接密钥
 
 在源机生成一次，并在首次部署时安全复制到待命机：
 
@@ -59,8 +147,9 @@ node src/cli.js keygen D:\dsh-standby\link-key.txt
 - 用 NTFS 权限限制为运行应用/目标接收端的账号可读，不要放入 OneDrive 等网盘同步目录、Git 仓库或工作区镜像。可用 `icacls` 按本机账号收紧权限。
 - 丢失或疑似泄露时：停止两端应用，重新生成密钥并按同样方式部署到两端，再重启。不要在运行期间替换密钥文件。
 - 界面的 `--link-key-file` 选项与 `DSH_STANDBY_LINK_KEY_FILE` 环境变量必须让两端指向同一份密钥内容。
+- 通过新配对向导生成的密钥位于各自状态目录的 `pairing-link-key.txt`（不是 `link-key.txt`）。`activate`/`failback` CLI 不会自动读取 `setup.json`，仍需显式传入 `--peer-url` 与 `--link-key-file`。
 
-## 4. 启动目标接收端
+### 5.2 启动目标接收端
 
 在待命机执行（路径按实际替换）：
 
@@ -90,7 +179,7 @@ New-NetFirewallRule -DisplayName "dsh-warm-standby link" -Direction Inbound `
   -Protocol TCP -LocalPort 43170 -RemoteAddress <源机地址> -Action Allow
 ```
 
-## 5. 启动源端应用
+### 5.3 启动源端应用
 
 在源机执行：
 
@@ -211,6 +300,8 @@ node src/cli.js activate --confirm `
   --link-key-file D:\dsh-standby\link-key.txt
 ```
 
+使用配对向导生成的配置时，密钥文件是状态目录下的 `pairing-link-key.txt`；`activate`/`failback` CLI 不会自动读取 `setup.json`，仍需显式传入 `--peer-url` 与 `--link-key-file`（对端地址见 `setup.json` 的 `peer` 字段）。
+
 若要从独立终端停源（必须确认终端不位于 DSH 进程树内）：
 
 ```powershell
@@ -293,9 +384,10 @@ node src/cli.js backfill --confirm --dsh-home D:\dsh-target-home
 
 ## 11. 状态、备份与升级
 
-- `role-state.json`、`activation-confirmation.json`、`activation-run.json`、目标备份/apply 记录都是安全状态，不应跨主机随意复制。
-- 保护状态目录、密钥、暂存、备份与日志的文件系统权限；完整镜像可能包含工作区中的敏感文件，即使 DSH 凭据本身没有同步。
+- `role-state.json`、`setup.json`、`activation-confirmation.json`、`activation-run.json`、目标备份/apply 记录都是安全状态，不应跨主机随意复制。
+- 保护状态目录、`pairing-link-key.txt`、`link-key.txt`、暂存、备份与日志的文件系统权限；完整镜像可能包含工作区中的敏感文件，即使 DSH 凭据本身没有同步。
 - 升级本项目代码前，先停止源端/目标端应用进程（无需为升级而停止正在运行的源端 DSH，但不要在写栅栏/激活期间升级）。重启应用后核对角色与预检。
+- 升级后继续使用桌面入口时，正常应用的启动配置来自 `setup.json`；如对端地址或路径变化，请用 `--pair-existing` 重新配对，不要手工编辑 `setup.json`。
 - 升级 DSH 前，先在隔离环境或非活动目标端确认会话日志、`workspace.json` 与投影缓存格式仍兼容；DSH 内部格式变化可能影响对齐与标题回填。
 - 修改 `paths.json` 后重启对应进程；旧目录数据不会自动迁移。需要扩容/换盘时，先规划并手工迁移，再更新配置并验证读取。
 - 项目版本与许可证变更见 [变更记录](../CHANGELOG.md)；许可证见 [LICENSE](../LICENSE)。
@@ -304,6 +396,13 @@ node src/cli.js backfill --confirm --dsh-home D:\dsh-target-home
 
 | 现象/错误码 | 常见原因 | 处理 |
 | --- | --- | --- |
+| 配对向导列出不到对端 | 仅一端开始广播；广播已超时（最长 300 秒）；不在同一网段；防火墙拦截 UDP 43172；Wi-Fi AP 隔离/访客网络/VPN | 两端都点击开始广播；核对两侧候选列表有刷新；检查防火墙与网段；必要时改用手动密钥方式。 |
+| 选择目标端后请求超时或失败 | 目标端不在广播；防火墙拦截 TCP 43173；目标端 IP 变化；目标端早已停止监听 | 目标端重新开始广播并确认向导仍打开；放行 43173；同一局域网内重新选择。 |
+| 配对提示不能配对/不兼容 | 两端同角色；历史源端不是活动写者；历史目标端不是待命；两端历史角色状态不构成合法角色对 | 核对两端角色与角色状态；先通过正式流程恢复合规状态；不要手工编辑 `role-state.json` 绕过检查。 |
+| 验证码不一致 | 请求被篡改或中间人拦截；选错了终端；会话已过期 | 不要点击确认；取消/拒绝本次配对并重新开始广播；只在可信局域网内配对。 |
+| 入口提示已有角色状态但没有配对配置 | 状态目录保留旧手动 `role-state.json`，没有 `setup.json` | 保留原启动方式；如需改用新入口，先关闭旧应用，再用 `--pair-existing --state-dir <旧状态目录>` 重新配对；或指定全新 `--state-dir`。 |
+| `--pair-existing` 被拒绝 | 该状态目录没有 `role-state.json` 也没有 `setup.json`；本机旧应用仍在运行 | 确认状态目录路径正确；关闭本机旧应用窗口后重试。 |
+| 配对完成后应用未启动或立即退出 | 配置写入失败、端口被占用、Node 路径或权限问题 | 查看控制台输出与 `setup.json`/`pairing-link-key.txt` 是否生成；检查端口 43160/43171/43170 是否被占用；修复后重新双击入口。 |
 | 链路 `link_auth_failed`、无法连接目标 | 密钥不一致、目标未启动、`--host` 仍为回环、防火墙拦截 | 核对两端密钥文件与路径；确认目标监听地址/端口和源机能访问的地址；开放受限入站；重启两端。 |
 | `role_state_missing_with_existing_state` 或启动被拒绝 | `role-state.json` 丢失，但状态目录有暂存/备份/日志等历史产物 | 不要删除状态目录后重来。恢复该端角色状态备份，或离线调查生成原因；不要手工伪造角色。 |
 | 启动角色核对失败/双端角色不一致 | 两端处在不同代次/状态、一侧状态文件被替换或旧状态未清理 | 核对两侧当前角色，先停止所有写入和 DSH；保持单写者，按正式流程恢复到一致角色。 |

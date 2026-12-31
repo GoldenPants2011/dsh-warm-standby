@@ -14,14 +14,17 @@
 
 ## 运行时拓扑
 
-两个独立进程：
+正常运行时包含两个独立进程；首次配对或历史终端重新配对时，单桌面入口（launcher）还会在本机托管一个临时配对服务。
 
 | 进程 | 入口 | 网络监听 | 主要职责 |
 | --- | --- | --- | --- |
 | 源端应用 | `src/main.js` | 仅回环 Web 端口（默认 43160） | 环境与清单、基线/增量、发起加密同步、激活准备/执行器、源端角色 |
 | 目标接收端 | `src/receiver-main.js` | 加密接收端口（默认 43170，可配置监听地址）；目标 UI 仅回环（默认 43171） | 接收并校验暂存/同步、目标状态界面、路径映射、备份、目标写入、目标角色 |
+| 桌面入口与配对服务 | `src/launcher.js`、`src/onboarding.js` | 配对 UI 仅回环（临时端口）；UDP 43172 局域网发现；目标端临时 TCP 43173 | 首次配对、历史终端重新配对、双端确认、密钥协商、写入启动配置和角色基线、启动正常应用 |
 
-两者都是普通 Node 进程，不需要启动 DSH 才能运行。DSH 数据目录对应用是外部事实源：源端只读扫描，目标端只在激活步骤写入且以备份和显式确认为前提。应用不会自动停止或启动目标 DSH；只有独立 CLI 的 `--stop-source` 会在显式启用时停止源端 DSH。
+它们都是普通 Node 进程，不需要启动 DSH 才能运行。DSH 数据目录对应用是外部事实源：源端只读扫描，目标端只在激活步骤写入且以备份和显式确认为前提。应用不会自动停止或启动目标 DSH；只有独立 CLI 的 `--stop-source` 会在显式启用时停止源端 DSH。配对服务不读取 DSH 会话内容，只读取本机角色状态摘要，并在配对完成后启动正常应用。
+
+配对向导打开时，源端与目标端都先在本机回环页面上手动开始广播。源端只监听/广播 UDP 并主动向目标端的临时配对端口发起 HTTP 请求；目标端额外监听 TCP 43173。配对完成后临时配对服务最多保留 60 秒用于接收最终确认，随后停止监听，正常应用继续运行。
 
 ```text
 源端应用                      目标接收端
@@ -37,7 +40,10 @@
 
 | 领域 | 模块 | 说明 |
 | --- | --- | --- |
-| 入口 | `src/cli.js` | 统一命令入口；转发到 `source`、`target`、`activate`、`failback`、`backfill`、`keygen` |
+| 入口 | `src/cli.js` | 统一命令入口；转发到 `setup`、`source`、`target`、`activate`、`failback`、`backfill`、`keygen` |
+| 入口 | `src/launcher.js` | 单桌面入口：读取 `setup.json`；未配对时启动配对服务；`--pair-existing` 进入历史终端重新配对；配对完成后启动正常应用 |
+| 配对 | `src/pairing-protocol.js`、`src/pairing-discovery.js`、`src/pairing-role-plan.js` | 临时 X25519/HKDF-SHA-256/AES-256-GCM、UDP 发现、邀请验证与终端兼容性/角色基线规划 |
+| 配对 | `src/onboarding.js`、`src/setup-config.js`、`src/onboarding-defaults.js` | 配对状态机、回环配对界面 API、目标临时配对服务、启动配置与 DSH 路径检测 |
 | 入口 | `src/main.js`、`src/server.js` | 源端进程、回环 Web 服务、源端 HTTP API |
 | 入口 | `src/receiver-main.js`、`src/receiver-server.js`、`src/receiver-ui-server.js` | 目标进程、加密链路服务、目标 UI API |
 | 入口 | `src/activate.js`、`src/failback.js`、`src/backfill-projections.js`、`src/link-keygen.js` | 激活、回切、标题投影回填、密钥生成 CLI |
@@ -50,7 +56,7 @@
 | 角色与流程 | `src/role-state.js`、`src/role-startup.js`、`src/role-flip.js`、`src/role-failback.js`、`src/flow-stage.js` | 角色状态与校验、启动保护、写栅栏/声明/回切、统一流程阶段 |
 | 激活编排 | `src/activation-preflight.js`、`src/activation-confirmation.js`、`src/activation-run.js`、`src/source-idle.js`、`src/source-process-control.js` | 只读预检、限时确认、受控执行器、源端写入安静检查和停源 |
 | 运行记录 | `src/activity-log.js`、`src/app-info.js` | 脱敏活动日志、应用元信息 |
-| 前端 | `public/app.js`、`public/target-app.js`、`public/target-mapping.js` | 源端、目标端、路径映射页面；纯静态资源，无前端构建步骤 |
+| 前端 | `public/onboarding.js`、`public/app.js`、`public/target-app.js`、`public/target-mapping.js` | 配对向导、源端、目标端、路径映射页面；纯静态资源，无前端构建步骤 |
 
 ## 应用状态布局
 
@@ -59,13 +65,15 @@
 ```text
 <source-state>/
 ├─ role-state.json                 # 源端角色、owner、代次、activationId
+├─ setup.json                      # 单桌面入口的启动配置（角色、对端、端口、DSH 路径；不含密钥内容）
+├─ pairing-link-key.txt            # 配对向导生成的 32 字节连接密钥
 ├─ baseline.json                   # 最近记录的源端清单基线
 ├─ activation-confirmation.json    # 限时激活确认
 ├─ activation-run.json             # 最近执行器运行记录
 ├─ activation-run.lock             # 执行器并发锁（运行期间）
 ├─ workspace-files-selection.json  # 最近工作区盘点/同步选择
 ├─ paths.json                      # 热备目录配置
-├─ link-key.txt                    # 未显式指定密钥文件时的默认位置
+├─ link-key.txt                    # 手动密钥模式/未显式指定密钥文件时的默认位置
 └─ logs/activity.jsonl             # 脱敏活动日志（可轮转）
 ```
 
@@ -74,10 +82,12 @@
 ```text
 <target-state>/
 ├─ role-state.json                 # 目标端角色
+├─ setup.json                      # 单桌面入口的启动配置（角色、对端摘要、端口、DSH 路径；不含密钥内容）
+├─ pairing-link-key.txt            # 配对向导生成的 32 字节连接密钥
 ├─ source-role-mirror.json         # 最近看到的源端角色摘要
 ├─ path-mapping.json               # 工作区目标路径、纳入/排除
 ├─ paths.json                      # 热备目录配置
-├─ link-key.txt                    # 默认密钥位置
+├─ link-key.txt                    # 手动密钥模式的默认位置
 ├─ staging/                        # 已提交的 DSH 暂存快照
 ├─ staging-batches/                # 上传批次临时数据
 ├─ profile-staging/                # 已提交的 Profile 插件投影
@@ -92,7 +102,59 @@
 └─ logs/activity.jsonl
 ```
 
-状态目录包含暂存副本、备份和可能的默认密钥文件，应当与 DSH 数据一样受到文件系统权限保护；不要把它提交到版本库或放入对其他用户可见的共享目录。
+状态目录包含暂存副本、备份、默认密钥和 `pairing-link-key.txt`，应当与 DSH 数据一样受到文件系统权限保护；不要把它提交到版本库或放入对其他用户可见的共享目录。`setup.json` 不含密钥内容；旧的手动配置可以继续使用 `link-key.txt`。配对向导覆盖已有 `setup.json` / `pairing-link-key.txt` 前会在内存中保存快照，写入失败时恢复原文件；重配对成功后会替换旧对端配置。
+
+## 配对发现与协议
+
+### 入口与终端类型
+
+单桌面入口 `src/launcher.js` 根据状态目录决定行为：
+
+- 存在有效的 `setup.json`：直接启动本机角色并打开对应正常界面；如果界面端口上已经有应用实例，则打开现有界面。
+- 没有 `setup.json` 且没有 `role-state.json`：启动全新终端配对（`mode=new`）。
+- `--pair-existing`：读取已有 `role-state.json`（以及可能存在的旧 `setup.json`），显式进入历史终端重新配对（`mode=re-pair`）。本机角色由历史角色状态固定；如果普通应用仍在运行，入口会拒绝进入，要求先关闭旧应用窗口。
+- 没有 `setup.json` 但有 `role-state.json` 且未指定 `--pair-existing`：入口拒绝自动覆盖，并提示使用历史终端重新配对或新的状态目录。
+
+配对邀请包含 `terminalKind`（`new` 或 `historical`）以及历史终端的角色状态摘要 `{state, owner, generation}`；全新终端的该字段为空。历史终端的摘要来自本机角色文件，不会在配对阶段修改；全新终端的最终基线由 `planPairingRoles` 决定。
+
+### 发现与限时
+
+- 发现使用 IPv4 UDP 43172 广播。只对 RFC1918、链路本地（169.254/16）和 CGNAT（100.64/10）网段计算每个接口的定向广播地址；不向公网单播地址发送邀请。每个邀请包含会话 ID、设备 ID、显示名称、角色、终端类型、角色状态摘要（仅历史终端）、临时 X25519 公钥、目标端的配对/链路端口、有效期与应用版本。
+- 用户必须在本机手动点击开始后才会广播；默认每 1 秒一次心跳。对端停止发送后，候选在约 4.5 秒内从列表消失。广播时长上限为 300 秒；到达上限自动停止，必须再次手动开始。源端在成功发出配对请求后主动停止广播；目标端在接受请求后主动停止广播，进一步缩短暴露窗口。
+- 目标端在开始广播时监听临时 HTTP 配对端口 43173；它只接受 `request`、`status`、`commit`、`cancel`，不暴露正常应用数据。配对完成并返回完成凭证后，launcher 最多再保留 60 秒用于接收丢失的最终确认，然后关闭临时配对服务；正常应用继续独立运行。
+- 配对请求在创建后默认有 120 秒确认窗口；目标端接受时重新给予 120 秒窗口。任一时间窗口结束，目标端返回 `expired`，源端清除本地待确认状态；需要重新开始广播。
+- 本机配对界面只绑定回环临时端口，并校验 Host/对端回环。候选、请求和状态 API 不返回私钥、会话密钥或长期连接密钥。
+
+### 密钥派生、消息认证与验证码
+
+1. 每次配对开始时两端各生成一个临时 X25519 密钥对。邀请只公开临时公钥；长随机 `sessionId` 与心跳用于区分并发邀请。
+2. 两端的邀请组成有序 transcript（终端类型、角色状态摘要、会话 ID、设备 ID、显示名称、临时公钥、目标端口），取其 SHA-256 摘要。`X25519 ECDH` 共享秘密以该摘要为 salt，经 HKDF-SHA-256 派生三份材料：AES-256-GCM 会话密钥、最终 32 字节连接密钥、5 字节短认证材料。短认证材料编码为 8 个 Base32 字符（40 位）并分组显示成一次性验证码。
+3. 配对消息使用 AES-256-GCM 加密；随机 96 位 nonce，128 位认证标签。AAD 绑定协议标识、用途、transcript 摘要和用途上下文（例如请求 ID）。用途包括请求、请求确认、状态、提交、完成和取消。
+4. 发起方在配对请求中附带一个用会话密钥加密的证明，接收方验证后才展示待确认请求。两端用户核对同一个一次性验证码并分别确认后，发起方发送加密提交，接收方发送完成凭证。长期连接密钥由两端各自派生，不经过网络。
+5. 任何邀请字段、终端类型、角色状态摘要或临时公钥被修改都会改变派生材料和验证码；AES-GCM 认证失败会直接拒绝消息。主动中间人可以截断/重放邀请，但无法在不被两次屏幕验证码比对发现的情况下建立一致会话。不得仅凭设备名称或 IP 接受配对。
+
+### 双端状态机
+
+- **源端发起**：源端从候选列表选择目标端并发送请求。请求发出后源端停止广播，等待目标端接受；收到 `accepted` 后由用户再次确认，发送提交并等待完成凭证。源端在目标端接受之前可以取消请求。
+- **目标端接收**：目标端显示收到的请求及验证码。接受后停止广播、拒绝同一时刻的其他待确认请求并进入等待源端最终确认；拒绝或取消则让源端状态变为 `rejected`。对已经接受的请求，目标端只能在源端尚未提交前取消。
+- **完成写入**：目标端验证提交后写入自己的 `setup.json`、`pairing-link-key.txt` 和（仅全新终端）角色基线种子，然后回复完成凭证；源端验证凭证后写入自己的配置和种子。目标端对同一已提交请求的重复提交再次返回表达同一完成状态的凭证（重新生成随机 nonce），允许源端在响应丢失时安全重试。写入配置/种子失败时，向导会恢复覆盖前的配置/密钥快照，并让配对保持未完成，便于重试。
+- **过期与竞态**：广播状态、请求等待、确认和写入由带 `expiresAt` 的状态与串行操作队列保护；结束、重置和关闭时清理计时器、临时网络套接字与等待中的确认。已建立的配对配置不会被自动改写，重新配对必须通过 `--pair-existing` 显式进入。
+
+### 历史终端与全新终端的角色基线
+
+`src/pairing-role-plan.js` 是两端共同使用的兼容性判断；候选列表、源端请求和目标端请求都会调用它，不只是在界面上禁用按钮。
+
+| 组合 | 结果 |
+| --- | --- |
+| 全新源端 + 全新目标端 | 写入源端 `active/source/代次 1`、目标端 `standby/source/代次 1` 基线。 |
+| 历史源端（`active/owner=source`，代次 N）+ 全新目标端 | 历史源端角色不变；全新目标端写入 `standby/owner=source/代次 N`。 |
+| 全新源端 + 历史目标端（`standby/owner=source`，代次 N） | 全新源端写入 `active/owner=source/代次 N`；历史目标端角色不变。 |
+| 历史源端 + 历史目标端 | 仅在现有两个角色状态已通过 `evaluateRolePair`（角色相反、代次/owner 一致、状态合规）且目标端不在 `activating` 时允许；两端角色都不改写。 |
+| 历史源端不是活动写者（例如 `fenced`）且对端是全新目标端 | 阻断，提示先恢复历史源端的活动写者状态。 |
+| 历史目标端不是待命（例如 `active`/`activating`）且对端是全新源端 | 阻断。 |
+| 任何不合规的历史组合/缺失有效角色状态 | 阻断，不自动修复或重置状态。 |
+
+配对成功后，只有 `terminalKind=new` 的一侧会写入角色状态种子；如果该侧意外已经存在 `role-state.json`，种子写入会拒绝覆盖。历史终端的 `role-state.json` 在重新配对过程中保持不变；覆盖旧 `setup.json`/密钥前有内存快照，失败时恢复。全新终端的种子写入发生在完成凭证/Ack 的同一提交路径内，随后 launcher 才启动正常应用，因此正常启动看到的是已对齐的代次，而不是默认代次 1。
 
 ## 角色状态机
 
@@ -248,11 +310,24 @@
 
 写接口要求 JSON，关键写入要求显式 `confirm:true`；具体字段与错误码以源码和 [实现细节](IMPLEMENTATION.md) 为准。
 
+配对向导回环 API（仅配对服务运行期间存在）：
+
+| 作用 | 接口 |
+| --- | --- |
+| 状态与表单默认值 | `GET /api/onboarding/state` |
+| 广播控制 | `POST /api/onboarding/start`、`POST /api/onboarding/stop`、`POST /api/onboarding/reset` |
+| 源端操作 | `POST /api/onboarding/request`、`POST /api/onboarding/confirm`、`POST /api/onboarding/cancel` |
+| 目标端操作 | `POST /api/onboarding/accept`、`POST /api/onboarding/reject` |
+
+这些接口只绑定回环地址，没有网络侧用户认证；页面本身也只是本机受信输入。目标端的 `http://<目标端地址>:43173/api/pair/*` 是临时网络配对端点（`request`、`status`、`commit`、`cancel`），不是正常应用 API，也不读取或写入 DSH 数据；只有配对开始后该端口才监听。
+
 加密链路端点由目标接收端在 `/api/link/*` 提供，包括 `ping`、`staging-state`、`stage/begin|chunk|finish`、`profile/begin|chunk|finish`、`workspace-files/begin|chunk|finish`、`activation-preflight`、`activation/apply-workspace-files`、`activation/apply-dsh-data`、`activation/claim`、`activation/failback`。这些端点要求对应角色、代次、确认和目标状态，不应直接暴露给不可信网络。
 
 ## 原子性与并发
 
 - 状态文件通常以临时文件加原子 rename 更新；存在 schema/版本检查，读取失败不会当作空状态继续。
+- 配对完成时写入 `setup.json` 与 `pairing-link-key.txt`，全新终端还会写入角色基线种子。写入前先在内存中保存已有配对文件快照；失败时恢复旧配置/密钥并清除本次新建的种子，配对保持未完成以便重试。历史终端的角色状态文件在配对过程中不写入，只会因已存在而阻止全新终端的种子覆盖。
+- 广播有效期（默认 300 秒）、候选有效期（4.5 秒）、请求确认窗口（默认 120 秒）和心跳（1 秒）完全由服务端计时器决定并与状态一起返回；前端倒计时只用于显示。已提交的配对请求再次收到同一提交时返回表达同一完成状态的凭证，可重试；不同的并发提交被控制器状态机拒绝。
 - 激活执行器使用独立锁文件拒绝并发；暂存会话、Profile 与工作区对象写入在提交前校验，失败清理半成品（可恢复上传除外）。
 - 目标写入前先备份并构建完整 prepared 数据，校验通过后才切换；失败时按类别尝试恢复旧数据。
 - 授权校验与目标写入之间存在正常的检查—执行窗口。操作者必须保持两端角色稳定、目标 DSH 停止，并确认没有其他进程同时修改状态或目标数据。
@@ -263,6 +338,8 @@
 - 应用针对 DSH 0.4.1 系列的会话日志、`workspace.json` 和 `session_projcache` v7 结构实现；DSH 升级后需重新核对格式与 session header/种子边界。
 - 当前验证环境为 Windows 与 Node.js 22.15+；PowerShell 进程探针与停源逻辑是 Windows 专用的。
 - 该项目没有 npm 运行时依赖；新增依赖必须评估许可、供应链与离线可用性，并同步更新 `SECURITY.md` 与 `LICENSE` 说明。
+- 单桌面入口与配对向导目前只面向 Windows（PowerShell 快捷方式脚本与进程探测）。快捷方式安装脚本要求 UTF-8 BOM，修改后需用 PowerShell 语法解析验证；配对协议本身只依赖 Node 内置模块（`node:crypto`、`node:dgram`、`node:http`）。
+- 配对测试使用内存发现总线（`tests/onboarding.test.mjs` 中的 `createMemoryNetwork`）和 UDP 回环传输，不会向真实局域网发送广播或修改真实状态目录。不要为测试在实机上运行真实广播；如需手工验证，务必使用隔离的状态目录并先确认当前没有正式环境在配对。
 - 所有测试夹具使用合成路径、合成密钥和哨兵字符串；不要提交真实会话、账号、Provider 配置或本地工作区数据。
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)

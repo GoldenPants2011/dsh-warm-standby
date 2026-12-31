@@ -83,7 +83,7 @@ test('unified CLI exposes commands and forwards command help', async () => {
 
   const help = await runCli(['help'])
   assert.equal(help.code, 0)
-  for (const command of ['source', 'target', 'activate', 'failback', 'backfill', 'keygen']) {
+  for (const command of ['setup', 'source', 'target', 'activate', 'failback', 'backfill', 'keygen']) {
     assert.match(help.output, new RegExp(`\\b${command}\\b`))
   }
 

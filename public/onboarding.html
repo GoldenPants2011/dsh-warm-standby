@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title id="document-title">DSH 独立暖备 · 首次配对</title>
+  <link rel="stylesheet" href="/onboarding.css">
+  <script src="/onboarding.js" defer></script>
+</head>
+<body>
+  <main class="onboarding-shell">
+    <header class="hero">
+      <div class="hero-mark" aria-hidden="true">DSH</div>
+      <div class="hero-copy">
+        <div class="eyebrow">DSH 独立暖备</div>
+        <h1 id="page-title">首次配对</h1>
+        <p id="page-subtitle" class="hero-subtitle">同一局域网内，两端一起开始广播、分别确认，应用会自动建立加密连接并启动对应角色。长期连接密钥不会进入广播包。</p>
+      </div>
+      <ol class="steps" aria-label="配对步骤">
+        <li><span>1</span>选择角色</li>
+        <li><span>2</span>广播并选择对端</li>
+        <li><span>3</span>核对验证码并确认</li>
+        <li><span>4</span>启动进入引导</li>
+      </ol>
+    </header>
+
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="action-error" class="notice notice-error" role="alert" hidden></div>
+
+    <section id="setup-view" class="panel" aria-labelledby="setup-title" hidden>
+      <div class="panel-heading">
+        <div>
+          <h2 id="setup-title">先选这台电脑的角色</h2>
+          <p class="muted">源端是正在使用 DSH 的电脑；目标端是用来接管的待命机。两端角色必须相反。</p>
+        </div>
+        <span class="tag">第 1 步</span>
+      </div>
+
+      <div class="role-grid" role="group" aria-label="本机角色">
+        <button type="button" id="role-source" class="role-card" aria-pressed="false">
+          <span class="role-icon" aria-hidden="true">源</span>
+          <span class="role-copy">
+            <strong>源端</strong>
+            <span>正在使用 DSH 的电脑。配对后在这里同步、预检与发起激活。</span>
+          </span>
+        </button>
+        <button type="button" id="role-target" class="role-card" aria-pressed="false">
+          <span class="role-icon" aria-hidden="true">标</span>
+          <span class="role-copy">
+            <strong>目标端</strong>
+            <span>用来接管的待命机。DSH 保持停止，接收会话、工作区与 Profile 投影。</span>
+          </span>
+        </button>
+      </div>
+
+      <div id="terminal-note" class="notice notice-warn" role="note" hidden></div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="input-name">本机显示名称</label>
+          <input id="input-name" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="例如：书房电脑">
+          <p class="hint">会显示在对端的候选列表里；如有多台同名终端，再结合 IP 与邀请编号区分。</p>
+        </div>
+        <div class="field">
+          <label for="input-dsh-home">本机 DSH 数据目录</label>
+          <input id="input-dsh-home" type="text" autocomplete="off" spellcheck="false" placeholder="例如：C:\Users\你\.dsh">
+          <p class="hint">用于源端读取，或作为目标端的 DSH 数据目录。目录应在本机；常见默认是用户目录下的 .dsh。</p>
+        </div>
+        <div class="field" id="source-profile-field">
+          <label for="input-profile">DSH Profile</label>
+          <input id="input-profile" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="desktop">
+          <p class="hint">源端默认使用 desktop；如使用其他 Profile，请与 DSH 启动时一致。</p>
+        </div>
+        <div class="field" id="target-executable-field">
+          <label for="input-executable">目标 DSH 可执行文件</label>
+          <input id="input-executable" type="text" autocomplete="off" spellcheck="false" placeholder="例如：C:\Program Files\DeepSeek Harness\DeepSeek Harness.exe">
+          <p class="hint" id="executable-hint">可留空，启动后会在预检中提示；填写完整路径可让首次预检更顺利。</p>
+        </div>
+      </div>
+
+      <div class="security-note">
+        <strong>安全提示</strong>
+        <p>广播只发出临时配对邀请和临时公钥，不包含长期连接密钥。两端核对同一个一次性验证码并分别确认后，应用才会在本机生成并保存连接密钥。</p>
+      </div>
+
+      <div class="form-actions">
+        <button type="button" id="btn-start" class="btn btn-primary">开始广播配对邀请</button>
+        <span class="muted">最长 300 秒后自动停止；超时后再次手动开始。</span>
+      </div>
+      <p class="footnote">两台电脑需处于同一局域网/网段，并允许 Windows 防火墙接收局域网发现与配对流量（UDP 43172、目标端 TCP 43173）。如果网络隔离了终端或拦截了广播，仍可使用 README 中的手动密钥方式。</p>
+    </section>
+
+    <section id="discovery-view" class="panel" aria-labelledby="discovery-title" hidden>
+      <div class="panel-heading discovery-heading">
+        <div>
+          <h2 id="discovery-title">正在配对</h2>
+          <p id="discovery-subtitle" class="muted"></p>
+        </div>
+        <div class="discovery-tools">
+          <span id="discovery-role" class="tag"></span>
+          <button type="button" id="btn-stop" class="btn btn-secondary" hidden>停止广播</button>
+        </div>
+      </div>
+      <p id="broadcast-countdown" class="countdown" role="timer" hidden></p>
+      <div id="discovery-content"></div>
+      <p class="footnote">只接受你认识的终端。两端屏幕上显示的验证码必须完全一致；任何一端拒绝、取消或超时，配对都会终止。</p>
+    </section>
+
+    <section id="paired-view" class="panel panel-success" aria-labelledby="paired-title" hidden>
+      <div class="success-mark" aria-hidden="true">✓</div>
+      <h2 id="paired-title">配对完成</h2>
+      <p id="paired-message" class="muted"></p>
+      <p id="paired-error" class="inline-error" role="alert" hidden></p>
+      <p id="paired-hint" class="footnote"></p>
+    </section>
+
+    <footer class="page-footer">
+      <span>DSH 独立暖备</span>
+      <span>本机配对服务只接受回环访问；配对结果以本机状态目录中的配置文件与密钥文件为准。</span>
+    </footer>
+  </main>
+  <noscript>
+    <div class="noscript-card">首次配对界面需要 JavaScript 才能发现和选择局域网内的终端。</div>
+  </noscript>
+</body>
+</html>

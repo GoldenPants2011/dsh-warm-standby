@@ -7,6 +7,7 @@ import { APP_INFO } from './app-info.js'
 const here = path.dirname(fileURLToPath(import.meta.url))
 
 export const CLI_COMMANDS = Object.freeze({
+  setup: { script: 'launcher.js', summary: '单桌面入口：首次配对、启动已配对应用或历史终端重新配对' },
   source: { script: 'main.js', summary: '启动本机源端应用与回环界面' },
   target: { script: 'receiver-main.js', summary: '启动目标接收端与目标端回环界面' },
   activate: { script: 'activate.js', summary: '执行受控激活；支持只写入与显式停源' },

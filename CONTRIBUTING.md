@@ -36,6 +36,9 @@ npm run test:activation-e2e
 - UI 文案使用中文；有写入风险或前置条件的按钮应提供 `title` 说明或可见提示，避免让操作者误以为按钮会自动写栅栏、翻转所有权或停止/启动 DSH。
 - 保持兼容性：会话日志、`workspace.json`、`session_projcache` 或 DSH 版本相关变更需说明目标 DSH 版本，并增加夹具验证。不要静默改变已有 schema 或状态文件格式。
 - 不新增运行时 npm 依赖，除非能说明必要性、离线可用性、许可证与安全影响，并同步更新 `SECURITY.md` 和 `README.md`。
+- 配对相关的安全变更必须保持“长期密钥不进入广播或配对消息”的约束；新增或修改广播/请求字段前评估信息泄露，并补充篡改、重放、过期和错误状态测试，同时更新 `SECURITY.md` 与 `docs/ARCHITECTURE.md`。
+- 历史终端配对必须保持显式进入、固定角色、不静默重置角色状态；全新终端才写入角色种子。任何放宽都要同步更新 `src/pairing-role-plan.js`、测试与文档。
+- 修改 `scripts/install-desktop-entry.ps1` 时保留 UTF-8 BOM（否则 Windows PowerShell 5.1 会因中文报解析错误），并用 PowerShell 语法解析验证。
 - 变更用户可见行为、接口、错误码、限制或部署步骤时，同时更新 `README.md`、相关 `docs/` 与 `CHANGELOG.md`。
 - 若引入第三方代码或素材，保留其版权与许可证，并在合适位置记录来源；不要移除或隐藏许可证声明。项目整体采用 MIT，提交即表示你有权按 MIT 提供该贡献。
 
@@ -55,6 +58,12 @@ npm pack --dry-run
 npm run test:activation-e2e
 ```
 
+配对相关测试约定：
+
+- 使用 `tests/onboarding.test.mjs` 的内存发现总线（`createMemoryNetwork`）或 `127.0.0.1` 回环 UDP，不要向真实局域网发送广播，也不要把测试指向真实状态目录。
+- 桌面快捷方式安装测试只写临时 `-Desktop` 目录，不要创建真实桌面或开始菜单快捷方式。
+- 如修改协议、密钥派生或状态机，运行 `tests/pairing-protocol.test.mjs`、`tests/onboarding.test.mjs`、`tests/launcher.test.mjs` 与全量 `node --test`；不得为通过测试而弱化角色/历史终端门禁。
+
 `npm pack --dry-run` 会生成较小的临时压缩包/列表，用于确认测试、密钥、日志和本机状态文件没有被打进包。不要提交 `*.tgz`、`node_modules/`、日志、密钥文件或测试生成的临时目录。
 
 提交前自查：
@@ -62,6 +71,7 @@ npm run test:activation-e2e
 - [ ] 新行为有对应测试；失败路径、权限门禁和并发/重试场景已考虑。
 - [ ] 代码、测试、夹具、截图和文档中没有真实路径、账号、工作区/Provider 名称、会话标题、内网地址、密钥或令牌。
 - [ ] `node --test` 全部通过，端到端演练通过（如适用）。
+- [ ] 配对改动未要求真实局域网广播或真实状态目录；桌面快捷方式测试只使用临时目录。
 - [ ] 文档与帮助文案与实际行为一致，尤其是目标端激活前备份需要手动创建、执行器不会自动启动目标 DSH 等限制。
 - [ ] 变更说明清晰，必要时包含升级/迁移步骤和已知限制。
 
