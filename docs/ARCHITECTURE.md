@@ -57,6 +57,7 @@
 | 激活编排 | `src/activation-preflight.js`、`src/activation-confirmation.js`、`src/activation-run.js`、`src/source-idle.js`、`src/source-process-control.js` | 只读预检、限时确认、受控执行器、源端写入安静检查和停源 |
 | 运行记录 | `src/activity-log.js`、`src/app-info.js` | 脱敏活动日志、应用元信息 |
 | 前端 | `public/onboarding.js`、`public/app.js`、`public/target-app.js`、`public/target-mapping.js` | 配对向导、源端、目标端、路径映射页面；纯静态资源，无前端构建步骤 |
+| 进度与界面辅助 | `src/operation-progress.js`、`public/styles.css` | 进程内操作进度跟踪器；栏目要点排版、按钮说明、结果高亮与进度面板样式 |
 
 ## 应用状态布局
 
@@ -300,12 +301,14 @@
 | 单步与回切辅助 | `POST /api/activation/fence`、`POST /api/activation/claim` |
 | 写栅栏失败恢复 | `POST /api/activation/release-fence`（仅失败于写入计划阶段、未写入任何目标文件且目标端为同代次待命时允许，需 `confirm:true`） |
 | 配置、日志与健康 | `GET/POST /api/storage`、`GET /api/logs`、`GET /api/health` |
+| 操作进度 | `GET /api/progress`（当前进程内最近的操作状态） |
 
 目标端回环 API：
 
 | 作用 | 接口 |
 | --- | --- |
 | 状态 | `GET /api/target/status` |
+| 操作进度 | `GET /api/target/progress`（与接收端共享的进程内操作状态） |
 | 路径映射 | `GET/PUT /api/target/path-mapping` |
 | 预览与写入计划 | `POST /api/target/session-alignment/preview`、`POST /api/target/workspace-files/plan` |
 | 写入与备份 | `POST /api/target/workspace-files/apply`、`POST /api/target/activation/backup`、`POST /api/target/activation/apply`、`POST /api/target/profile/install` |
@@ -335,6 +338,7 @@
 - 目标写入前先备份并构建完整 prepared 数据，校验通过后才切换；失败时按类别尝试恢复旧数据。
 - 授权校验与目标写入之间存在正常的检查—执行窗口。操作者必须保持两端角色稳定、目标 DSH 停止，并确认没有其他进程同时修改状态或目标数据。
 - 回切与激活不自动回滚已完成的业务数据；备份和归档用于手工恢复。
+- 操作进度只保存在内存中，用于界面提示，不是持久化作业记录、也不作为同步或激活是否成功的依据；操作是否成功以各接口响应、活动日志和状态文件为准。源端与目标端是独立进程，各自只显示本机侧进度；两端同时显示同一次跨端推送，是因为源端记录上传进度、目标端记录接收分块进度，而非共享同一个跟踪器。
 
 ## 兼容性与维护
 

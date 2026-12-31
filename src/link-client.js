@@ -218,7 +218,7 @@ export class LinkClient {
     return this.request('stage-chunk', 'stage/chunk', packet)
   }
 
-  async uploadRange({ filePath, startByte, endByte, batchId, upload }) {
+  async uploadRange({ filePath, startByte, endByte, batchId, upload, onProgress = null }) {
     const length = endByte - startByte
     if (!Number.isInteger(startByte) || !Number.isInteger(endByte) || length < 0) {
       throw new Error('invalid upload range')
@@ -249,6 +249,7 @@ export class LinkClient {
         position += bytesRead
         bytes += bytesRead
         chunks += 1
+        onProgress?.({ bytes, chunks })
       }
     } finally {
       await handle.close()

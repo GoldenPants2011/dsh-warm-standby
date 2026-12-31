@@ -24,6 +24,7 @@ import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging
 import { resolveStandbyPaths } from './standby-paths.js'
 import { WorkspaceFilesStagingStore, WorkspaceFilesSyncError } from './workspace-files-sync.js'
 import { applyWorkspaceFilePlan, WorkspaceFilesApplyError } from './workspace-files-apply.js'
+import { createOperationTracker } from './operation-progress.js'
 
 const PURPOSE_BY_PATH = new Map([
   ['/api/link/ping', 'ping'],
@@ -96,6 +97,7 @@ export function createReceiverServer({
   systemProbe = null,
   pathMappingStore = null,
   standbyPaths = null,
+  progress = null,
 }) {
   if (!stateDir) throw new Error('stateDir is required')
   const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
@@ -111,6 +113,36 @@ export function createReceiverServer({
   const profileStore = new ProfileStagingStore({ stateDir, stagingRoot: paths.effective.profileStagingDir })
   const workspaceFilesStore = new WorkspaceFilesStagingStore({ stateDir, rootDir: paths.effective.workspaceFilesStagingDir })
   const activityLog = getActivityLogger({ stateDir, app: 'target', logsDir: paths.effective.logsDir })
+  const operations = progress ?? createOperationTracker()
+  const inbound = { stage: null, profile: null, workspace: null }
+  const beginInbound = (kind, key, options) => {
+    const operation = operations.start(key, options)
+    inbound[kind] = { received: 0, total: Number.isFinite(options.total) ? options.total : null, operation }
+  }
+  const updateInbound = (kind, bytes) => {
+    const state = inbound[kind]
+    if (!state) return
+    if (Number.isFinite(bytes) && bytes > 0) state.received += bytes
+    state.operation.update({
+      phase: 'receive',
+      message: `正在接收源端推送（已接收 ${state.received} 字节）`,
+      completed: state.received,
+      total: state.total,
+      unit: 'bytes',
+    })
+  }
+  const completeInbound = (kind, { message, result = null }) => {
+    const state = inbound[kind]
+    if (!state) return
+    state.operation.complete({ message, result })
+    inbound[kind] = null
+  }
+  const failInbound = (kind, error) => {
+    const state = inbound[kind]
+    if (!state) return
+    state.operation.fail(error)
+    inbound[kind] = null
+  }
   const preflightContext = {
     ...(dshHome ? { dshHome } : {}),
     ...(dshExecutable ? { dshExecutable } : {}),
@@ -235,15 +267,29 @@ export function createReceiverServer({
             )
           }
           payload = await receiver.beginBatch(beginPayload)
+          beginInbound('stage', 'stage-receive', {
+            label: '接收源端暂存推送',
+            message: `准备接收 ${Array.isArray(payload.uploads) ? payload.uploads.length : 0} 个上传任务`,
+            total: Number.isFinite(payload.totalUploadBytes) ? payload.totalUploadBytes : null,
+            unit: 'bytes',
+          })
           await activityLog.action('staging.batch_begin', '接收源端暂存批次', {
             batchId: beginPayload.batchId,
             uploadCount: Array.isArray(payload.uploads) ? payload.uploads.length : 0,
           })
         } else if (purpose === 'stage-chunk') {
           payload = await receiver.writeChunkPacket(opened.plaintext)
+          updateInbound('stage', payload?.received ?? 0)
         } else if (purpose === 'stage-finish') {
           const finishPayload = parseJsonPayload(opened.plaintext)
           payload = await receiver.finishBatch(finishPayload)
+          completeInbound('stage', {
+            message: '目标暂存已接收并提交',
+            result: {
+              targetUpdatedAt: payload?.target?.updatedAt ?? null,
+              sessions: payload?.target?.sessions?.count ?? null,
+            },
+          })
           await activityLog.action('staging.batch_finish', '提交源端暂存批次', {
             batchId: finishPayload.batchId ?? null,
             targetUpdatedAt: payload?.target?.updatedAt ?? null,
@@ -276,6 +322,12 @@ export function createReceiverServer({
             inventory: beginPayload.inventory,
             sourceRole: beginPayload.sourceRole ?? null,
           })
+          beginInbound('profile', 'profile-receive', {
+            label: '接收源端 Profile 插件推送',
+            message: `准备接收 ${beginPayload.inventory?.summary?.fileCount ?? '若干'} 个文件`,
+            total: Number.isFinite(beginPayload.inventory?.summary?.totalBytes) ? beginPayload.inventory.summary.totalBytes : null,
+            unit: 'bytes',
+          })
           await activityLog.action('profile.begin', '接收 Profile 暂存会话', {
             files: beginPayload.inventory?.summary?.fileCount ?? null,
             totalBytes: beginPayload.inventory?.summary?.totalBytes ?? null,
@@ -293,6 +345,7 @@ export function createReceiverServer({
             throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入 Profile 暂存。')
           }
           payload = await profileStore.writeChunkPacket(opened.plaintext)
+          updateInbound('profile', payload?.received ?? 0)
         } else if (purpose === 'profile-finish') {
           const finishPayload = parseJsonPayload(opened.plaintext)
           if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
@@ -308,6 +361,14 @@ export function createReceiverServer({
             throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交 Profile 暂存。')
           }
           payload = await profileStore.finish({ syncId: finishPayload.syncId })
+          completeInbound('profile', {
+            message: 'Profile 插件已接收并提交暂存',
+            result: {
+              files: payload?.staged?.profile?.fileCount ?? null,
+              bytes: payload?.staged?.profile?.totalBytes ?? null,
+              bundles: payload?.staged?.profile?.bundles?.length ?? null,
+            },
+          })
           await activityLog.action('profile.finish', '提交 Profile 暂存', {
             bundleCount: payload?.staged?.profile?.bundles?.length ?? null,
             fileCount: payload?.staged?.profile?.fileCount ?? null,
@@ -340,6 +401,12 @@ export function createReceiverServer({
             manifest: beginPayload.manifest,
             sourceRole: beginPayload.sourceRole ?? null,
           })
+          beginInbound('workspace', 'workspace-receive', {
+            label: '接收源端业务工作区文件推送',
+            message: `准备接收 ${Array.isArray(payload.neededDigests) ? payload.neededDigests.length : 0} 个文件对象`,
+            total: Number.isFinite(payload.neededBytes) ? payload.neededBytes : null,
+            unit: 'bytes',
+          })
           await activityLog.action('workspace_files.begin', '接收工作区文件同步会话', {
             fileCount: payload.fileCount ?? null,
             totalBytes: payload.totalBytes ?? null,
@@ -357,6 +424,7 @@ export function createReceiverServer({
             throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入工作区文件暂存。')
           }
           payload = await workspaceFilesStore.writeChunkPacket(opened.plaintext)
+          updateInbound('workspace', payload?.received ?? 0)
         } else if (purpose === 'workspace-files-finish') {
           const finishPayload = parseJsonPayload(opened.plaintext)
           if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
@@ -372,6 +440,14 @@ export function createReceiverServer({
             throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交工作区文件暂存。')
           }
           payload = await workspaceFilesStore.finish({ syncId: finishPayload.syncId })
+          completeInbound('workspace', {
+            message: '业务工作区文件已接收并提交目标暂存',
+            result: {
+              fileCount: payload?.staged?.summary?.fileCount ?? null,
+              totalBytes: payload?.staged?.summary?.totalBytes ?? null,
+              uniqueObjects: payload?.staged?.summary?.uniqueObjects ?? null,
+            },
+          })
           await activityLog.action('workspace_files.finish', '提交工作区文件暂存', {
             workspaceCount: payload?.staged?.summary?.workspaceCount ?? null,
             fileCount: payload?.staged?.summary?.fileCount ?? null,
@@ -484,6 +560,12 @@ export function createReceiverServer({
           const state = await receiver.readState()
           const view = await mappingView(state)
           const probe = systemProbe ?? probeTargetSystem
+          const applyOperation = operations.start(
+            purpose === 'activation-workspace-apply' ? 'activation-workspace-apply' : 'activation-dsh-apply',
+            purpose === 'activation-workspace-apply'
+              ? { label: '目标端写入工作区文件（源端发起）', message: '写入目标映射目录中的工作区文件', unit: 'files', total: null }
+              : { label: '目标端写入目标 DSH 数据（源端发起）', message: '写入会话、附件与 workspace.json', unit: 'steps', total: null },
+          )
           if (purpose === 'activation-workspace-apply') {
             const record = await applyWorkspaceFilePlan({
               stateDir,
@@ -511,6 +593,7 @@ export function createReceiverServer({
                 backupName: record.backupName,
               },
             }
+            applyOperation.complete({ message: '目标工作区文件已写入', result: payload.result })
           } else {
             const record = await applyActivationDshData({
               stateDir,
@@ -539,11 +622,18 @@ export function createReceiverServer({
                 backupName: record.backupName,
               },
             }
+            applyOperation.complete({ message: '目标 DSH 数据已写入', result: payload.result })
           }
         } else {
           throw new ReceiverError('unsupported_endpoint', '不支持的链路端点。')
         }
       } catch (error) {
+        if (purpose === 'activation-workspace-apply' || purpose === 'activation-dsh-apply') {
+          operations.failKey(purpose === 'activation-workspace-apply' ? 'activation-workspace-apply' : 'activation-dsh-apply', error)
+        }
+        if (purpose === 'stage-begin' || purpose === 'stage-chunk' || purpose === 'stage-finish') failInbound('stage', error)
+        if (purpose === 'profile-begin' || purpose === 'profile-chunk' || purpose === 'profile-finish') failInbound('profile', error)
+        if (purpose === 'workspace-files-begin' || purpose === 'workspace-object-chunk' || purpose === 'workspace-files-finish') failInbound('workspace', error)
         if (error instanceof ReceiverError || error instanceof ProfileSyncError
           || error instanceof WorkspaceFilesSyncError || error instanceof RoleFlipError
           || error instanceof WorkspaceFilesApplyError || error instanceof ActivationApplyError

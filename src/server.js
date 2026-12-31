@@ -15,6 +15,7 @@ import {
   runSourceActivation,
 } from './activation-run.js'
 import { getActivityLogger } from './activity-log.js'
+import { createOperationTracker } from './operation-progress.js'
 import { assessCredentialSync, inspectCredentials } from './credentials.js'
 import { detectEnvironment } from './environment.js'
 import { compareManifestToBaseline } from './incremental.js'
@@ -160,6 +161,7 @@ export function createStandbyServer({
   let workspaceFilesSyncInFlight = null
   let activationPrepareInFlight = null
   let activationRunInFlight = null
+  const operations = createOperationTracker()
   const standbyPaths = resolveStandbyPaths({ stateDir: effectiveStateDir, side: 'source' })
   const activityLog = getActivityLogger({
     stateDir: effectiveStateDir,
@@ -190,10 +192,11 @@ export function createStandbyServer({
     })
   }
 
-  const currentManifest = () => {
+  const currentManifest = (onProgress = null) => {
     if (!manifestInFlight) {
       manifestInFlight = buildInventoryManifest({
         ...detectionOptions,
+        ...(typeof onProgress === 'function' ? { onProgress } : {}),
         hashCache: attachmentHashCache,
       }).finally(() => {
         manifestInFlight = null
@@ -286,14 +289,64 @@ export function createStandbyServer({
         })
         return
       }
+      if (url.pathname === '/api/progress') {
+        sendJson(response, 200, { ok: true, operations: operations.list(), serverTime: new Date().toISOString() })
+        return
+      }
       if (url.pathname === '/api/environment') {
-        const environment = await detectEnvironment(detectionOptions)
-        sendJson(response, 200, environment)
+        const operation = operations.start('environment', {
+          label: '检测本机 DSH 环境',
+          message: '读取 DSH 数据目录与 Profile',
+          unit: 'steps',
+          total: 4,
+        })
+        try {
+          const environment = await detectEnvironment({
+            ...detectionOptions,
+            onProgress: patch => operation.update(patch),
+          })
+          operation.complete({
+            message: '本机环境检测完成',
+            result: {
+              detectedAt: environment.detectedAt,
+              dshVersion: environment.dsh.version,
+              sessions: environment.sessions.count,
+              bundles: environment.plugins.bundleCount,
+              warnings: environment.warnings.length,
+            },
+          })
+          sendJson(response, 200, environment)
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/manifest') {
-        const manifest = await currentManifest()
-        sendJson(response, 200, manifest)
+        const operation = operations.start('manifest', {
+          label: '生成源端清单',
+          message: '扫描会话、附件与工作区',
+          unit: 'steps',
+          total: 4,
+        })
+        try {
+          const manifest = await currentManifest(patch => operation.update(patch))
+          operation.complete({
+            message: manifest.ready ? '源端清单已就绪' : '源端清单存在阻断项',
+            result: {
+              generatedAt: manifest.generatedAt,
+              ready: manifest.ready,
+              sessions: manifest.sessions?.count ?? 0,
+              attachmentObjects: manifest.attachments?.counts?.verifiedObjects ?? 0,
+              issues: manifest.issues?.length ?? 0,
+              durationMs: manifest.durationMs ?? null,
+            },
+          })
+          sendJson(response, 200, manifest)
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/baseline') {
@@ -308,8 +361,15 @@ export function createStandbyServer({
           sendJson(response, 200, { baseline: { exists: false } })
           return
         }
-        const manifest = await currentManifest()
+        const operation = operations.start('baseline', {
+          label: '记录源端基线',
+          message: '重新生成源端清单',
+          unit: 'steps',
+          total: 4,
+        })
+        const manifest = await currentManifest(patch => operation.update(patch))
         if (!manifest.ready) {
+          operation.fail(new Error('当前清单尚未就绪，不能记录基线。'))
           sendJson(response, 409, {
             error: 'baseline_requires_ready_manifest',
             message: '当前清单尚未就绪，不能记录基线。请先处理清单问题。',
@@ -317,13 +377,27 @@ export function createStandbyServer({
           })
           return
         }
-        const record = await saveBaseline(effectiveStateDir, manifest)
-        await activityLog.action('baseline.save', '记录本机基线', {
-          sessionCount: manifest.sessions?.count ?? null,
-          attachmentObjects: manifest.attachments?.counts?.verifiedObjects ?? null,
-          workspaceCount: manifest.workspace?.count ?? null,
-        })
-        sendJson(response, 201, { baseline: baselineMetadata(record), manifest })
+        try {
+          const record = await saveBaseline(effectiveStateDir, manifest)
+          await activityLog.action('baseline.save', '记录本机基线', {
+            sessionCount: manifest.sessions?.count ?? null,
+            attachmentObjects: manifest.attachments?.counts?.verifiedObjects ?? null,
+            workspaceCount: manifest.workspace?.count ?? null,
+          })
+          operation.complete({
+            message: '已记录源端基线',
+            result: {
+              recordedAt: record.recordedAt ?? record.createdAt ?? null,
+              sessions: manifest.sessions?.count ?? 0,
+              attachmentObjects: manifest.attachments?.counts?.verifiedObjects ?? 0,
+              workspaces: manifest.workspace?.count ?? 0,
+            },
+          })
+          sendJson(response, 201, { baseline: baselineMetadata(record), manifest })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/delta') {
@@ -335,8 +409,33 @@ export function createStandbyServer({
           })
           return
         }
-        const current = await currentManifest()
-        const diff = await compareManifestToBaseline({ current, baseline: record })
+        const operation = operations.start('delta', {
+          label: '检测源端增量',
+          message: '重新生成清单并与基线比较',
+          unit: 'steps',
+          total: 4,
+        })
+        let current
+        let diff
+        try {
+          current = await currentManifest(patch => operation.update(patch))
+          operation.update({ phase: 'compare', message: '比较基线与当前清单', completed: 3, total: 4, unit: 'steps' })
+          diff = await compareManifestToBaseline({ current, baseline: record })
+          operation.complete({
+            message: diff.summary?.changed ? '检测到源端变化' : '源端相对基线无变化',
+            result: {
+              comparedAt: diff.comparedAt,
+              changed: diff.summary?.changed ?? false,
+              needsTransfer: diff.summary?.needsTransfer ?? false,
+              sessionsAdded: diff.summary?.sessions?.added ?? 0,
+              sessionsAppended: diff.summary?.sessions?.appended ?? 0,
+              attachmentsAdded: diff.summary?.attachments?.addedObjects ?? 0,
+            },
+          })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
         sendJson(response, 200, {
           baseline: baselineMetadata(record),
           current,
@@ -433,8 +532,15 @@ export function createStandbyServer({
           })
           return
         }
-        const manifest = await currentManifest()
+        const operation = operations.start('staging-sync', {
+          label: '推送暂存到目标端',
+          message: '准备源端清单',
+          unit: 'steps',
+          total: 4,
+        })
+        const manifest = await currentManifest(patch => operation.update(patch))
         if (!manifest.ready) {
+          operation.fail(new Error('当前源端清单尚未就绪，不能同步到目标暂存。'))
           sendJson(response, 409, {
             error: 'source_manifest_not_ready',
             message: '当前源端清单尚未就绪，不能同步到目标暂存。',
@@ -449,6 +555,7 @@ export function createStandbyServer({
               currentManifest: manifest,
               client,
               sourceRole: roleStateSummary(localRole),
+              onProgress: patch => operation.update(patch),
             })
           })().finally(() => {
             stagingSyncInFlight = null
@@ -456,6 +563,17 @@ export function createStandbyServer({
         }
         try {
           const result = await stagingSyncInFlight
+          operation.complete({
+            message: result.unchanged ? '目标暂存已是最新，无需推送' : '已推送到目标暂存并通过目标端校验',
+            result: {
+              synced: result.synced === true,
+              unchanged: result.unchanged === true,
+              uploadedBytes: result.uploaded?.bytes ?? 0,
+              uploadedChunks: result.uploaded?.chunks ?? 0,
+              uploadedItems: result.uploaded?.count ?? 0,
+              targetUpdatedAt: result.target?.updatedAt ?? null,
+            },
+          })
           await activityLog.action('staging.sync', result.unchanged ? '目标暂存无需更新' : '同步到目标暂存完成', {
             synced: result.synced === true,
             unchanged: result.unchanged === true,
@@ -466,12 +584,14 @@ export function createStandbyServer({
           sendJson(response, 200, { ok: true, result })
         } catch (error) {
           if (error instanceof LinkError) {
+            operation.fail(error)
             await activityLog.action('staging.sync_failed', '同步到目标暂存失败', {
               code: error.code,
               message: error.message,
             })
             sendJson(response, 409, { error: error.code, message: error.message })
           } else {
+            operation.fail(error)
             throw error
           }
         }
@@ -503,16 +623,36 @@ export function createStandbyServer({
           })
           return
         }
+        const operation = operations.start('profile-sync', {
+          label: '推送 Profile 插件到目标暂存',
+          message: '准备 Profile 插件清单',
+          unit: 'bytes',
+          total: null,
+        })
         if (!profileSyncInFlight) {
           profileSyncInFlight = (async () => {
             const client = await createPeerClient(config)
-            return syncProfileToTarget({ profileDir, client, sourceRole: roleStateSummary(localRole) })
+            return syncProfileToTarget({
+              profileDir,
+              client,
+              sourceRole: roleStateSummary(localRole),
+              onProgress: patch => operation.update(patch),
+            })
           })().finally(() => {
             profileSyncInFlight = null
           })
         }
         try {
           const result = await profileSyncInFlight
+          operation.complete({
+            message: 'Profile 插件已推送到目标暂存',
+            result: {
+              files: result.files,
+              bytes: result.bytes,
+              chunks: result.chunks,
+              bundles: result.staged?.profile?.bundles?.length ?? 0,
+            },
+          })
           await activityLog.action('profile.sync', '同步 Profile 插件到目标暂存', {
             files: result.files,
             bytes: result.bytes,
@@ -524,12 +664,14 @@ export function createStandbyServer({
           sendJson(response, 200, { ok: true, result })
         } catch (error) {
           if (error instanceof LinkError || error instanceof ProfileSyncError) {
+            operation.fail(error)
             await activityLog.action('profile.sync_failed', '同步 Profile 插件失败', {
               code: error.code,
               message: error.message,
             })
             sendJson(response, 409, { error: error.code, message: error.message })
           } else {
+            operation.fail(error)
             throw error
           }
         }
@@ -563,31 +705,56 @@ export function createStandbyServer({
           })
           return
         }
-        const manifest = await currentManifest()
-        const workspaces = Array.isArray(manifest?.workspace?.workspaces)
-          ? manifest.workspace.workspaces
-          : []
-        await writeWorkspaceFilesSelection(effectiveStateDir, {
-          selectedOptionals,
-          excludedWorkspaceIds,
-        }).catch(() => {})
-        const plan = await scanWorkspaceFiles({
-          workspaces,
-          selectedOptionals,
-          excludedWorkspaceIds,
+        const operation = operations.start('workspace-plan', {
+          label: '盘点业务工作区文件',
+          message: '读取源端清单与工作区登记',
+          unit: 'steps',
+          total: 4,
         })
-        await activityLog.action('workspace_files.plan', '盘点工作区文件', {
-          includedFiles: plan.totals.includedFiles,
-          includedBytes: plan.totals.includedBytes,
-          optionalDirectories: plan.totals.optionalDirectories,
-          optionalBytes: plan.totals.optionalBytes,
-          selectedOptionalDirectories: plan.totals.selectedOptionalDirectories,
-          selectedOptionalCount: selectedOptionals.length,
-          excludedWorkspaceCount: plan.totals.excludedWorkspaces,
-          fileLimitExceeded: plan.fileLimitExceeded === true,
-          issueCount: Array.isArray(plan.issues) ? plan.issues.length : 0,
-        })
-        sendJson(response, 200, { ok: true, plan })
+        try {
+          const manifest = await currentManifest(patch => operation.update(patch))
+          const workspaces = Array.isArray(manifest?.workspace?.workspaces)
+            ? manifest.workspace.workspaces
+            : []
+          await writeWorkspaceFilesSelection(effectiveStateDir, {
+            selectedOptionals,
+            excludedWorkspaceIds,
+          }).catch(() => {})
+          const plan = await scanWorkspaceFiles({
+            workspaces,
+            selectedOptionals,
+            excludedWorkspaceIds,
+            onProgress: patch => operation.update(patch),
+          })
+          operation.complete({
+            message: `盘点完成：${plan.totals.includedFiles} 个文件`,
+            result: {
+              generatedAt: plan.generatedAt,
+              durationMs: plan.durationMs,
+              includedFiles: plan.totals.includedFiles,
+              includedBytes: plan.totals.includedBytes,
+              optionalDirectories: plan.totals.optionalDirectories,
+              excludedWorkspaces: plan.totals.excludedWorkspaces,
+              fileLimitExceeded: plan.fileLimitExceeded === true,
+              issues: plan.issues?.length ?? 0,
+            },
+          })
+          await activityLog.action('workspace_files.plan', '盘点工作区文件', {
+            includedFiles: plan.totals.includedFiles,
+            includedBytes: plan.totals.includedBytes,
+            optionalDirectories: plan.totals.optionalDirectories,
+            optionalBytes: plan.totals.optionalBytes,
+            selectedOptionalDirectories: plan.totals.selectedOptionalDirectories,
+            selectedOptionalCount: selectedOptionals.length,
+            excludedWorkspaceCount: plan.totals.excludedWorkspaces,
+            fileLimitExceeded: plan.fileLimitExceeded === true,
+            issueCount: Array.isArray(plan.issues) ? plan.issues.length : 0,
+          })
+          sendJson(response, 200, { ok: true, plan })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/workspace-files/sync') {
@@ -631,7 +798,13 @@ export function createStandbyServer({
           })
           return
         }
-        const manifest = await currentManifest()
+        const operation = operations.start('workspace-sync', {
+          label: '推送业务工作区文件到目标暂存',
+          message: '准备源端清单与工作区文件清单',
+          unit: 'steps',
+          total: 4,
+        })
+        const manifest = await currentManifest(patch => operation.update(patch))
         const workspaces = Array.isArray(manifest?.workspace?.workspaces)
           ? manifest.workspace.workspaces
           : []
@@ -648,6 +821,7 @@ export function createStandbyServer({
               excludedWorkspaceIds,
               client,
               sourceRole: roleStateSummary(localRole),
+              onProgress: patch => operation.update(patch),
             })
           })().finally(() => {
             workspaceFilesSyncInFlight = null
@@ -655,6 +829,17 @@ export function createStandbyServer({
         }
         try {
           const result = await workspaceFilesSyncInFlight
+          operation.complete({
+            message: '业务工作区文件已推送到目标暂存',
+            result: {
+              files: result.files,
+              totalBytes: result.totalBytes,
+              uploadedObjects: result.uploadedObjects,
+              uploadedBytes: result.uploadedBytes,
+              reusedObjects: result.reusedObjects,
+              chunks: result.chunks,
+            },
+          })
           await activityLog.action('workspace_files.sync', '同步工作区文件到目标暂存', {
             files: result.files,
             totalBytes: result.totalBytes,
@@ -668,12 +853,14 @@ export function createStandbyServer({
           sendJson(response, 200, { ok: true, result })
         } catch (error) {
           if (error instanceof LinkError || error instanceof WorkspaceFilesSyncError) {
+            operation.fail(error)
             await activityLog.action('workspace_files.sync_failed', '同步工作区文件失败', {
               code: error.code,
               message: error.message,
             })
             sendJson(response, 409, { error: error.code, message: error.message })
           } else {
+            operation.fail(error)
             throw error
           }
         }
@@ -730,6 +917,12 @@ export function createStandbyServer({
           throw error
         }
         activationRunInFlight = true
+        const operation = operations.start('activation-execute', {
+          label: writeOnly ? '仅写入目标数据（不翻转所有权）' : '激活执行器（写入与所有权翻转）',
+          message: '准备执行激活器',
+          unit: 'steps',
+          total: 9,
+        })
         try {
           const run = await runSourceActivation({
             stateDir: effectiveStateDir,
@@ -737,7 +930,21 @@ export function createStandbyServer({
             client,
             confirm: true,
             writeOnly,
+            onProgress: patch => operation.update(patch),
             ...(systemProbe ? { probeSource: async () => systemProbe({}) } : {}),
+          })
+          operation.complete({
+            message: writeOnly ? '仅写入目标数据完成（未翻转所有权）' : '激活执行器完成（已写入目标并翻转所有权）',
+            result: {
+              runId: run.runId,
+              mode: run.mode,
+              sourceState: run.sourceRoleAfter?.state ?? null,
+              sourceOwner: run.sourceRoleAfter?.owner ?? null,
+              targetState: run.targetRoleAfter?.state ?? null,
+              targetOwner: run.targetRoleAfter?.owner ?? null,
+              generation: run.sourceRoleAfter?.generation ?? null,
+              ownershipFlipped: run.ownershipFlipped === true,
+            },
           })
           await activityLog.action('activation.execute', writeOnly
             ? '激活器仅写入目标数据（未翻转所有权）'
@@ -752,6 +959,7 @@ export function createStandbyServer({
           })
           sendJson(response, 200, { ok: true, run })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ActivationRunError || error instanceof LinkError || error instanceof RoleFlipError) {
             await activityLog.action('activation.execute_failed', '激活器执行失败', {
               runId: error.run?.runId ?? null,
@@ -933,8 +1141,15 @@ export function createStandbyServer({
           sendJson(response, 409, { error: 'role_state_not_active', message: '本机当前不是活动写者，不能执行激活准备。' })
           return
         }
+        const operation = operations.start('activation-prepare', {
+          label: '激活前准备（最终同步与只读预检）',
+          message: '重新生成源端清单',
+          unit: 'steps',
+          total: 5,
+        })
         const manifest = await currentManifest()
         if (!manifest?.ready) {
+          operation.fail(new Error('源端清单尚未就绪，不能执行激活准备。'))
           sendJson(response, 409, { error: 'source_manifest_not_ready', message: '源端清单尚未就绪，不能执行激活准备。' })
           return
         }
@@ -942,6 +1157,7 @@ export function createStandbyServer({
         if (!activationPrepareInFlight) {
           activationPrepareInFlight = (async () => {
             const client = await createPeerClient(config)
+            operation.update({ phase: 'staging', message: '推送最终暂存差异', completed: 1, total: 5, unit: 'steps' })
             const staging = await syncToStaging({
               currentManifest: manifest,
               client,
@@ -952,7 +1168,9 @@ export function createStandbyServer({
             if (typeof profileDir !== 'string' || !profileDir) {
               throw new LinkError('profile_dir_missing', '源端 Profile 目录不可用，不能执行激活准备。')
             }
+            operation.update({ phase: 'profile', message: '推送 Profile 插件投影', completed: 2, total: 5, unit: 'steps' })
             const profile = await syncProfileToTarget({ profileDir, client, sourceRole })
+            operation.update({ phase: 'workspace-files', message: '推送业务工作区文件', completed: 3, total: 5, unit: 'steps' })
             const selection = await readWorkspaceFilesSelection(effectiveStateDir)
             const selectedOptionals = selection?.selectedOptionals ?? []
             const excludedWorkspaceIds = selection?.excludedWorkspaceIds ?? []
@@ -974,6 +1192,7 @@ export function createStandbyServer({
               summary: built.manifest.summary,
               selectedOptionals,
             }
+            operation.update({ phase: 'preflight', message: '执行目标端只读预检', completed: 4, total: 5, unit: 'steps' })
             const targetResponse = await client.activationPreflight({
               sourceRole,
               sourceProfile: manifest?.profile ?? null,
@@ -998,6 +1217,10 @@ export function createStandbyServer({
               excludedWorkspaceIds,
             }
             if (!targetPreflight || (targetPreflight.blockers ?? []).length > 0) {
+              operation.complete({
+                message: '目标端预检存在阻断项，未生成激活确认',
+                result: { blocked: true, blockers: (targetPreflight?.blockers ?? []).length },
+              })
               return {
                 ok: false,
                 blocked: true,
@@ -1017,6 +1240,16 @@ export function createStandbyServer({
                 profileStagedAt: targetPreflight.profile?.stagedProfile?.updatedAt ?? null,
               },
               prepared,
+            })
+            operation.complete({
+              message: '激活前准备完成，已生成限时确认',
+              result: {
+                confirmationId: confirmation.id,
+                expiresAt: confirmation.expiresAt,
+                sessions: staging.uploaded?.count ?? 0,
+                profileBytes: profile.bytes ?? 0,
+                workspaceFiles: workspaceFiles.files ?? 0,
+              },
             })
             return { ok: true, blocked: false, confirmation, targetWarnings: targetPreflight.warnings ?? [] }
           })().finally(() => {
@@ -1048,6 +1281,7 @@ export function createStandbyServer({
             })
           }
         } catch (error) {
+          operation.fail(error)
           if (error instanceof LinkError || error instanceof ProfileSyncError
             || error instanceof WorkspaceFilesSyncError) {
             await activityLog.action('activation.prepare_failed', '激活准备失败', {

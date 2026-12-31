@@ -5,6 +5,7 @@ import { readLinkKey } from './link-crypto.js'
 import { PathMappingStore } from './path-mapping.js'
 import { createReceiverServer } from './receiver-server.js'
 import { createReceiverUiServer } from './receiver-ui-server.js'
+import { createOperationTracker } from './operation-progress.js'
 import { RoleStateStore } from './role-state.js'
 import { resolveStandbyPaths } from './standby-paths.js'
 import { resolveStateDir } from './state.js'
@@ -127,6 +128,7 @@ try {
   console.error(`路径映射配置不可用：${error.message}`)
 }
 
+const operations = createOperationTracker()
 const server = createReceiverServer({
   stateDir,
   stagingDir: standbyPaths.effective.stagingDir,
@@ -136,6 +138,7 @@ const server = createReceiverServer({
   dshHome,
   dshExecutable,
   standbyPaths,
+  progress: operations,
 })
 let uiServer = null
 
@@ -148,6 +151,7 @@ function startTargetUi(linkPort) {
     pathMappingStore: mappingStore,
     dshHome,
     standbyPaths,
+    progress: operations,
   })
   uiServer.on('error', error => {
     if (error.code === 'EADDRINUSE') {

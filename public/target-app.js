@@ -28,6 +28,7 @@ const state = {
   applyingDshData: false,
   dshDataApplyError: null,
   dshDataApplyResult: null,
+  operations: [],
 }
 
 const collapsedCards = new Set()
@@ -194,9 +195,66 @@ function toggleCardCollapsed(title) {
   render()
 }
 
+function renderCardNote(note) {
+  const text = typeof note === 'string' ? note.trim() : ''
+  if (!text) return note ? h('div', { className: 'card-note' }, note) : null
+  const sentences = text.split(/(?<=[。；])/).map(part => part.trim()).filter(Boolean)
+  if (sentences.length >= 2 && text.length >= 48) {
+    return h(
+      'div',
+      { className: 'card-note card-note-structured' },
+      h('ul', { className: 'card-points' }, ...sentences.map(sentence => h('li', null, sentence))),
+    )
+  }
+  return h('p', { className: 'card-note' }, text)
+}
+
+function highlightResultNotes(container) {
+  for (const element of container.querySelectorAll('p.card-footnote')) {
+    const text = (element.textContent ?? '').trim()
+    if (/^(已|生成于|检测于|记录于|最近|激活前备份已|激活准备确认|工作区文件已|Profile 已|保存成功|完成|成功)/.test(text)
+      || /(生成于|检测于|记录于|已写入|已创建|已同步|已推送|已应用|有效期|有效至|完成于|已释放|新增 \d)/.test(text)) {
+      element.classList.add('result-highlight')
+    }
+  }
+  for (const element of container.querySelectorAll('span.muted.small, div.muted.small')) {
+    const text = (element.textContent ?? '').trim()
+    if (/(生成于|检测于|记录于|完成于|有效至|检测时间|数据更新于)/.test(text)) {
+      element.classList.add('result-inline-highlight')
+    }
+  }
+}
+
+function appendButtonGuide(bodyElement) {
+  const entries = []
+  for (const button of bodyElement.querySelectorAll('button')) {
+    if (button.classList.contains('card-toggle') || button.classList.contains('phase-jump')) continue
+    const label = (button.textContent ?? '').replace(/\s+/g, ' ').trim()
+    const help = (button.getAttribute('title') ?? '').trim()
+    if (!label || !help) continue
+    entries.push({ label, help })
+  }
+  if (entries.length === 0) return
+  bodyElement.append(h(
+    'details',
+    { className: 'button-guide', open: '' },
+    h('summary', null, `按钮说明（${entries.length} 个）`),
+    h(
+      'ul',
+      { className: 'button-guide-list' },
+      ...entries.map(entry => h('li', null, h('strong', null, entry.label), h('span', null, `：${entry.help}`))),
+    ),
+  ))
+}
+
 function card({ stage = null, title, badges = [], note = null, className = '' }, ...body) {
   const collapsed = collapsedCards.has(title)
   const displayTitle = stage ? `阶段 ${stage} · ${title}` : title
+  const bodyElement = collapsed ? null : h('div', { className: 'card-body' }, body)
+  if (bodyElement) {
+    highlightResultNotes(bodyElement)
+    appendButtonGuide(bodyElement)
+  }
   return h(
     'section',
     {
@@ -216,7 +274,7 @@ function card({ stage = null, title, badges = [], note = null, className = '' },
           stage ? h('span', { className: 'card-stage', title: `流程阶段 ${stage}` }, stage) : null,
           h('span', { className: 'card-title-text' }, title),
         ),
-        note ? h('p', { className: 'card-note' }, note) : null,
+        renderCardNote(note),
       ),
       h(
         'div',
@@ -236,14 +294,107 @@ function card({ stage = null, title, badges = [], note = null, className = '' },
         ),
       ),
     ),
-    collapsed ? null : h('div', { className: 'card-body' }, body),
+    bodyElement,
   )
 }
 
-function kv(label, ...value) {
+function formatProgressCount(operation, value) {
+  if (!Number.isFinite(value)) return '—'
+  if (operation.unit === 'bytes') return fmtBytes(value)
+  if (operation.unit === 'files') return `${numberFormatter.format(value)} 个文件`
+  if (operation.unit === 'objects') return `${numberFormatter.format(value)} 个对象`
+  if (operation.unit === 'steps') return `${numberFormatter.format(value)} 步`
+  if (operation.unit === 'items') return `${numberFormatter.format(value)} 项`
+  return numberFormatter.format(value)
+}
+
+function renderOperationProgress(operation) {
+  const total = Number.isFinite(operation.total) && operation.total > 0 ? operation.total : null
+  const completed = Number.isFinite(operation.completed) ? operation.completed : null
+  const percent = total !== null && completed !== null
+    ? Math.max(0, Math.min(100, Math.round((completed / total) * 100)))
+    : null
+  const stateLabel = operation.state === 'running' ? '进行中' : operation.state === 'completed' ? '已完成' : '失败'
+  const countText = total !== null && completed !== null
+    ? `${formatProgressCount(operation, completed)} / ${formatProgressCount(operation, total)}`
+    : (completed !== null ? formatProgressCount(operation, completed) : '')
   return h(
     'div',
-    { className: 'kv-row' },
+    { className: `operation-item operation-${operation.state}` },
+    h(
+      'div',
+      { className: 'operation-head' },
+      h('strong', null, operation.label ?? operation.key ?? '操作'),
+      h('span', { className: `operation-state operation-state-${operation.state}` }, stateLabel),
+      percent !== null ? h('span', { className: 'operation-percent' }, `${percent}%`) : null,
+    ),
+    h(
+      'div',
+      {
+        className: `progress-track${percent === null ? ' is-indeterminate' : ''}`,
+        role: 'progressbar',
+        'aria-label': operation.label ?? operation.key ?? '操作进度',
+        'aria-valuemin': '0',
+        'aria-valuemax': '100',
+        ...(percent !== null ? { 'aria-valuenow': String(percent) } : {}),
+      },
+      h('div', { className: 'progress-fill', ...(percent !== null ? { style: `width:${percent}%` } : {}) }),
+    ),
+    h(
+      'div',
+      { className: 'operation-meta' },
+      operation.message ? h('span', null, operation.message) : null,
+      countText ? h('span', { className: 'mono' }, countText) : null,
+      operation.finishedAt
+        ? h('span', null, `${operation.state === 'failed' ? '结束于' : '完成于'} ${fmtTime(operation.finishedAt)}`)
+        : (operation.startedAt ? h('span', null, `开始于 ${fmtTime(operation.startedAt)}`) : null),
+    ),
+  )
+}
+
+function renderProgressPanel() {
+  const now = Date.now()
+  const operations = (state.operations ?? []).filter(operation => operation
+    && (operation.state === 'running'
+      || (operation.finishedAt && now - Date.parse(operation.finishedAt) < 20_000)))
+  if (operations.length === 0) {
+    return h('section', { id: 'operation-progress', className: 'operation-progress', 'aria-label': '操作进度', hidden: true })
+  }
+  return h(
+    'section',
+    { id: 'operation-progress', className: 'operation-progress', 'aria-label': '操作进度', 'aria-live': 'polite' },
+    h(
+      'div',
+      { className: 'operation-progress-head' },
+      h('strong', null, '操作进度'),
+      h('span', { className: 'muted small' }, '本机执行进度；源端发起的推送与目标写入在两端分别显示。'),
+    ),
+    h('div', { className: 'operation-list' }, ...operations.map(renderOperationProgress)),
+  )
+}
+
+async function loadProgress() {
+  try {
+    const response = await fetch('/api/target/progress', { cache: 'no-store' })
+    if (!response.ok) return
+    const payload = await response.json().catch(() => null)
+    state.operations = Array.isArray(payload?.operations) ? payload.operations : []
+  } catch {
+    return
+  }
+  const current = document.getElementById('operation-progress')
+  if (current) current.replaceWith(renderProgressPanel())
+}
+
+function kv(label, ...value) {
+  const highlighted = [
+    '检测时间', '最近检测', '最近保存', '最近备份', '暂存时间', '生成时间', '有效期',
+    '最近同步', '盘点时间', '写入范围（不含已排除工作区）', '已排除（不参与写入）',
+    '新增', '覆盖', '保持不变', '缺失对象',
+  ].includes(String(label))
+  return h(
+    'div',
+    { className: `kv-row${highlighted ? ' kv-highlight' : ''}` },
     h('span', { className: 'kv-label' }, label),
     h('div', { className: 'kv-value' }, value),
   )
@@ -861,6 +1012,7 @@ function renderPathMappingCard(data) {
       {
         className: 'btn btn-primary',
         type: 'button',
+        title: '打开路径映射配置页，按工作区分别设置本机目标路径与排除项；保存后需重新运行源端激活预检。',
         onClick: () => window.location.assign('/mapping'),
       },
       '编辑路径映射',
@@ -1571,6 +1723,7 @@ function render() {
     { className: 'app-shell' },
     renderHeader(data),
     renderFlowChain(targetFlowCurrentIndex(data)),
+    renderProgressPanel(),
     data ? renderGlance(data) : null,
     main,
     renderFooter(data),
@@ -1587,3 +1740,7 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') loadStatus()
 })
+setInterval(() => {
+  if (document.visibilityState === 'visible') loadProgress()
+}, 800)
+loadProgress()

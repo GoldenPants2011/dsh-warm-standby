@@ -74,6 +74,7 @@ export async function scanWorkspaceFiles({
   excludedWorkspaceIds = [],
   maxFiles = DEFAULT_MAX_FILES,
   collectFiles = false,
+  onProgress = null,
 } = {}) {
   const startedAt = Date.now()
   const excludedSet = new Set(excludedWorkspaceIds)
@@ -94,9 +95,17 @@ export async function scanWorkspaceFiles({
     excludedCounts: emptyExclusionCounts(),
   }
 
-  for (const workspace of workspaces) {
+  for (let workspaceIndex = 0; workspaceIndex < workspaces.length; workspaceIndex += 1) {
+    const workspace = workspaces[workspaceIndex]
     if (!workspace || typeof workspace.id !== 'string') continue
     const title = typeof workspace.title === 'string' && workspace.title ? workspace.title : '（未命名工作区）'
+    onProgress?.({
+      phase: 'workspaces',
+      message: `盘点工作区：${title}（已计入 ${totals.includedFiles} 个文件）`,
+      completed: workspaceIndex,
+      total: workspaces.length,
+      unit: 'workspaces',
+    })
     if (excludedSet.has(workspace.id)) {
       totals.excludedWorkspaces += 1
       items.push({ workspaceId: workspace.id, title, sourcePath: workspace.path ?? null, excluded: true })
@@ -209,8 +218,22 @@ export async function scanWorkspaceFiles({
     for (const issue of item.issues) {
       if (issues.length < 50) issues.push({ workspaceId: workspace.id, ...issue })
     }
+    onProgress?.({
+      phase: 'workspaces',
+      message: `已盘点：${title}（${item.includedFiles} 个文件）`,
+      completed: workspaceIndex + 1,
+      total: workspaces.length,
+      unit: 'workspaces',
+    })
     items.push(item)
   }
+  onProgress?.({
+    phase: 'workspaces',
+    message: `工作区盘点完成（${totals.includedFiles} 个文件）`,
+    completed: workspaces.length,
+    total: workspaces.length,
+    unit: 'workspaces',
+  })
   const fileLimitExceeded = totals.includedFiles > maxFiles
   return {
     schema: WORKSPACE_FILE_PLAN_SCHEMA,

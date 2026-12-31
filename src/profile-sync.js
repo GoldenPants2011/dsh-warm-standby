@@ -304,8 +304,9 @@ export function compareStagedProfile(sourceProfile, stagedProfile, { excludedPlu
 }
 
 /** Send the safe profile projection to the target receiver's profile staging. */
-export async function syncProfileToTarget({ profileDir, client, sourceRole = null }) {
+export async function syncProfileToTarget({ profileDir, client, sourceRole = null, onProgress = null }) {
   if (!client) throw new Error('client is required')
+  onProgress?.({ phase: 'inventory', message: '盘点 Profile 插件文件' })
   const { inventory, entries } = await buildProfileSyncInventory({ profileDir })
   const syncId = randomUUID()
   await client.profileBegin({
@@ -315,6 +316,10 @@ export async function syncProfileToTarget({ profileDir, client, sourceRole = nul
   })
   let bytes = 0
   let chunks = 0
+  const totalBytes = Number.isFinite(inventory?.summary?.totalBytes)
+    ? inventory.summary.totalBytes
+    : entries.reduce((sum, entry) => sum + (entry.sizeBytes ?? 0), 0)
+  onProgress?.({ phase: 'upload', message: `上传 Profile 文件（${entries.length} 个）`, completed: 0, total: totalBytes, unit: 'bytes' })
   for (const entry of entries) {
     const data = entry.content ?? await readFile(entry.sourcePath)
     if (data.length !== entry.sizeBytes || sha256(data) !== entry.sha256) {
@@ -336,8 +341,10 @@ export async function syncProfileToTarget({ profileDir, client, sourceRole = nul
       offset = end
       bytes += part.length
       chunks += 1
+      onProgress?.({ phase: 'upload', message: '上传 Profile 文件分块', completed: bytes, total: totalBytes, unit: 'bytes' })
     }
   }
+  onProgress?.({ phase: 'finish', message: '校验并提交暂存 Profile' })
   const finished = await client.profileFinish(syncId)
   return {
     synced: true,

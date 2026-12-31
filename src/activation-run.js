@@ -161,6 +161,7 @@ export async function runSourceActivation({
   clock = () => new Date(),
   writeRecord = true,
   lock = writeRecord,
+  onProgress = null,
 } = {}) {
   if (confirm !== true) {
     throw new ActivationRunError('activation_run_confirmation_required', '执行激活器需要显式确认（confirm:true）。')
@@ -219,6 +220,21 @@ export async function runSourceActivation({
     else step.finishedAt = toIso(clock())
     Object.assign(step, extra)
     run.currentStep = state === 'running' ? key : null
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress({
+          key,
+          phase: key,
+          label: step.label,
+          message: `${step.label}${state === 'running' ? '（执行中）' : state === 'done' ? '（完成）' : state === 'failed' ? '（失败）' : ''}`,
+          completed: run.steps.filter(item => item.state === 'done').length,
+          total: STEP_DEFINITIONS.length,
+          unit: 'steps',
+        })
+      } catch {
+        // Progress is diagnostic only; never break the activation run.
+      }
+    }
   }
   const persist = async () => {
     if (writeRecord) await persistRun(stateDir, run)

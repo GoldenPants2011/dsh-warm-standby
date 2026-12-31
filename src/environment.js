@@ -397,9 +397,14 @@ export async function detectEnvironment(options = {}) {
     )
   }
 
+  const report = typeof options.onProgress === 'function' ? options.onProgress : null
+  report?.({ phase: 'environment', message: '读取 DSH 数据目录与 Profile', completed: 1, total: 4, unit: 'steps' })
   const plugins = await readProfilePlugins(profileDir, warnings)
+  report?.({ phase: 'plugins', message: '检查 Profile 插件与 Bundle', completed: 2, total: 4, unit: 'steps' })
   const workspaceState = await readWorkspaceState(dshHome, warnings)
+  report?.({ phase: 'workspaces', message: '读取工作区登记', completed: 3, total: 4, unit: 'steps' })
   const sessions = await scanSessions(dshHome, workspaceState, options, warnings)
+  report?.({ phase: 'sessions', message: `扫描会话元数据（${sessions.count} 个）`, completed: 4, total: 4, unit: 'steps' })
 
   return {
     app: APP_INFO,

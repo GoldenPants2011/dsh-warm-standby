@@ -188,6 +188,7 @@ export function createReceiverUiServer({
   pathMappingStore = null,
   dshHome = null,
   standbyPaths = null,
+  progress = null,
 } = {}) {
   if (!stateDir) throw new Error('stateDir is required')
   const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
@@ -287,6 +288,14 @@ export function createReceiverUiServer({
         return
       }
 
+      if (url.pathname === '/api/target/progress') {
+        sendJson(response, 200, {
+          ok: true,
+          operations: typeof progress?.list === 'function' ? progress.list() : [],
+          serverTime: new Date().toISOString(),
+        })
+        return
+      }
       if (url.pathname === '/api/target/status') {
         const state = await receiver.readState()
         const roleState = await roleStore.ensure()

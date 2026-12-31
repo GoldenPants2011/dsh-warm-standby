@@ -1480,3 +1480,235 @@ textarea {
     transition: none;
   }
 }
+
+/* Readable card copy, visible button guides, highlighted operation results. */
+.card-note-structured {
+  margin-top: 6px;
+}
+
+.card-points {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card-points li {
+  position: relative;
+  padding-left: 14px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.card-points li::before {
+  position: absolute;
+  top: 0.62em;
+  left: 0;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand);
+  opacity: 0.7;
+  content: '';
+}
+
+.button-guide {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+.button-guide summary {
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.button-guide-list {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.button-guide-list li {
+  overflow-wrap: anywhere;
+}
+
+.button-guide-list strong {
+  color: var(--text-soft);
+  font-weight: 650;
+}
+
+.card-footnote.result-highlight {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-left: 3px solid var(--brand);
+  border-radius: 0 8px 8px 0;
+  background: var(--brand-soft);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.result-inline-highlight {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.kv-row.kv-highlight {
+  margin-right: -8px;
+  margin-left: -8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--brand-soft);
+}
+
+.kv-row.kv-highlight .kv-value {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Live operation progress (source and target UIs). */
+.operation-progress {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--brand-border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.operation-progress[hidden] {
+  display: none;
+}
+
+.operation-progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+
+.operation-list {
+  display: grid;
+  gap: 10px;
+}
+
+.operation-item {
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.operation-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12.5px;
+}
+
+.operation-state {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.operation-state-running {
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+}
+
+.operation-state-completed {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.operation-state-failed {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.operation-percent {
+  margin-left: auto;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.progress-track {
+  position: relative;
+  height: 6px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-strong);
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--brand), var(--brand-strong));
+  transition: width 0.25s ease;
+}
+
+.progress-track.is-indeterminate .progress-fill {
+  width: 38%;
+  animation: progress-slide 1.3s ease-in-out infinite;
+}
+
+.operation-failed .progress-fill {
+  background: var(--error);
+}
+
+.operation-completed .progress-fill {
+  background: var(--success);
+}
+
+.operation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+@keyframes progress-slide {
+  0% {
+    transform: translateX(-105%);
+  }
+
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-track.is-indeterminate .progress-fill {
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+}

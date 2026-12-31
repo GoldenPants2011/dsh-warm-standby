@@ -329,6 +329,7 @@ function failedAttachmentScan(error) {
 export async function buildInventoryManifest(options = {}) {
   const startedAt = Date.now()
   const hashCache = options.hashCache instanceof Map ? options.hashCache : null
+  const report = typeof options.onProgress === 'function' ? options.onProgress : null
   const environment = await detectEnvironment({
     ...options,
     maxSessions: options.maxSessions ?? 100000,
@@ -336,10 +337,22 @@ export async function buildInventoryManifest(options = {}) {
 
   const sessions = []
   const sessionIssues = []
-  for (const session of environment.sessions.items) {
+  const sessionItems = environment.sessions.items
+  const sessionTotal = sessionItems.length
+  for (let index = 0; index < sessionItems.length; index += 1) {
+    const session = sessionItems[index]
     const inspected = await inspectSessionLog(environment.dsh.home, session)
     sessions.push(inspected)
     sessionIssues.push(...inspected.issues)
+    if (index === 0 || (index + 1) % 5 === 0 || index + 1 === sessionTotal) {
+      report?.({
+        phase: 'sessions',
+        message: `校验会话帧 ${index + 1}/${sessionTotal}`,
+        completed: index + 1,
+        total: sessionTotal,
+        unit: 'sessions',
+      })
+    }
   }
   if (environment.sessions.truncated) {
     sessionIssues.push({
@@ -352,7 +365,9 @@ export async function buildInventoryManifest(options = {}) {
 
   let attachments
   try {
-    attachments = await scanAttachments({ dshHome: environment.dsh.home, hashCache })
+    attachments = await scanAttachments({ dshHome: environment.dsh.home, hashCache, onProgress: report
+      ? update => report({ phase: 'attachments', message: update.message, completed: update.completed, total: null, unit: 'objects' })
+      : null })
   } catch (error) {
     attachments = failedAttachmentScan(error)
   }

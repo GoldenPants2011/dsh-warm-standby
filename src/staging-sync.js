@@ -57,6 +57,7 @@ export async function syncToStaging({
   currentManifest,
   client,
   sourceRole = createInitialRoleState('source'),
+  onProgress = null,
 }) {
   if (!currentManifest?.ready) {
     throw new LinkError('source_manifest_not_ready', '源端清单尚未就绪，不能同步到目标暂存。')
@@ -102,6 +103,7 @@ export async function syncToStaging({
     workspace: !targetState || diff.workspace.changed,
   }
   const batchId = randomUUID()
+  onProgress?.({ phase: 'begin', message: '准备目标暂存批次' })
   const begin = await client.beginBatch({
     batchId,
     baseUpdatedAt: targetState?.updatedAt ?? null,
@@ -111,6 +113,16 @@ export async function syncToStaging({
   })
   let bytes = 0
   let chunks = 0
+  const totalUploadBytes = Number.isFinite(begin.totalUploadBytes)
+    ? begin.totalUploadBytes
+    : (begin.uploads ?? []).reduce((sum, upload) => sum + Math.max(0, upload.toByte - upload.fromByte), 0)
+  onProgress?.({
+    phase: 'upload',
+    message: `上传暂存差异（${begin.uploads?.length ?? 0} 个上传任务）`,
+    completed: 0,
+    total: totalUploadBytes,
+    unit: 'bytes',
+  })
   for (const upload of begin.uploads ?? []) {
     const filePath = uploadFilePath(currentManifest, upload)
     const result = await client.uploadRange({
@@ -119,10 +131,21 @@ export async function syncToStaging({
       endByte: upload.toByte,
       batchId,
       upload: upload.key,
+      onProgress: progress => {
+        onProgress?.({
+          phase: 'upload',
+          message: '上传暂存差异分块',
+          completed: Math.min(totalUploadBytes, bytes + (progress.bytes ?? 0)),
+          total: totalUploadBytes,
+          unit: 'bytes',
+        })
+      },
     })
     bytes += result.bytes
     chunks += result.chunks
+    onProgress?.({ phase: 'upload', message: '上传暂存差异分块', completed: bytes, total: totalUploadBytes, unit: 'bytes' })
   }
+  onProgress?.({ phase: 'finish', message: '校验并提交目标暂存批次' })
   const finish = await client.finishBatch(batchId)
   return {
     synced: true,

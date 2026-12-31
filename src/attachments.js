@@ -48,7 +48,7 @@ function addIssue(issues, code, message, relativePath = null) {
  * are hash-verified; display-name aliases under files/ reference a canonical
  * file object and are never treated as another copy of the bytes.
  */
-export async function scanAttachments({ dshHome, hashCache = null }) {
+export async function scanAttachments({ dshHome, hashCache = null, onProgress = null }) {
   const rootRelative = 'attachments/v1'
   const root = path.join(dshHome, 'attachments', 'v1')
   const rootInfo = await statOrNull(root)
@@ -179,6 +179,9 @@ export async function scanAttachments({ dshHome, hashCache = null }) {
           verified,
           ...(verified ? {} : { actualSha256 }),
         })
+        if (objects.length === 1 || objects.length % 25 === 0) {
+          onProgress?.({ message: `校验附件对象 ${objects.length} 个`, completed: objects.length })
+        }
       }
     }
   }
@@ -186,6 +189,7 @@ export async function scanAttachments({ dshHome, hashCache = null }) {
   const canonicalFiles = new Map(
     objects.filter(item => item.kind === 'file').map(item => [item.digest, item]),
   )
+  onProgress?.({ message: `校验附件显示名（规范对象 ${objects.length} 个）`, completed: objects.length })
   const filesDir = path.join(root, 'files')
   const filesInfo = await statOrNull(filesDir)
   if (filesInfo?.isDirectory()) {

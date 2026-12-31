@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { LinkClient } from '../src/link-client.js'
 import { createReceiverServer } from '../src/receiver-server.js'
+import { createOperationTracker } from '../src/operation-progress.js'
 import {
   buildProfileSyncInventory,
   compareStagedProfile,
@@ -237,7 +238,8 @@ test('encrypted link profile endpoints stage the profile under the receiver stat
   const stateDir = path.join(root, 'receiver-state')
   await mkdir(stateDir, { recursive: true })
   const linkKey = randomBytes(32)
-  const server = createReceiverServer({ stateDir, linkKey })
+  const tracker = createOperationTracker()
+  const server = createReceiverServer({ stateDir, linkKey, progress: tracker })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -248,6 +250,11 @@ test('encrypted link profile endpoints stage the profile under the receiver stat
   const sourceRole = createInitialRoleState('source')
   const result = await syncProfileToTarget({ profileDir, client, sourceRole })
   assert.equal(result.synced, true)
+  const receiveOperation = tracker.list().find(item => item.key === 'profile-receive')
+  assert.equal(receiveOperation?.state, 'completed')
+  assert.ok(receiveOperation.total > 0)
+  assert.equal(receiveOperation.completed, receiveOperation.total)
+  assert.equal(receiveOperation.result?.files, result.files)
   const state = await readProfileStagingState(stateDir)
   assert.equal(state.bundleId, result.staged.bundleId)
   assert.deepEqual(state.profile.bundles.map(item => item.name), ['@test/a'])

@@ -151,8 +151,10 @@ export async function syncWorkspaceFilesToTarget({
   sourceRole = null,
   chunkBytes = null,
   maxFiles,
+  onProgress = null,
 } = {}) {
   if (!client) throw new Error('client is required')
+  onProgress?.({ phase: 'manifest', message: '盘点并生成工作区文件清单' })
   const { manifest, sourceFiles, digests } = await buildWorkspaceFileManifest({
     workspaces,
     selectedOptionals,
@@ -170,6 +172,16 @@ export async function syncWorkspaceFilesToTarget({
     if (neededSet.has(digest)) continue
     neededSet.add(digest)
   }
+  const totalUploadBytes = Number.isFinite(begin.neededBytes)
+    ? begin.neededBytes
+    : [...neededSet].reduce((sum, digest) => sum + (digests.get(digest)?.sizeBytes ?? 0), 0)
+  onProgress?.({
+    phase: 'upload',
+    message: `上传工作区文件对象（${neededSet.size} 个）`,
+    completed: 0,
+    total: totalUploadBytes,
+    unit: 'bytes',
+  })
   const chunkSize = Number.isInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : client.chunkBytes
   let uploadedBytes = 0
   let chunks = 0
@@ -211,6 +223,13 @@ export async function syncWorkspaceFilesToTarget({
         offset += bytesRead
         uploadedBytes += bytesRead
         chunks += 1
+        onProgress?.({
+          phase: 'upload',
+          message: '上传工作区文件分块',
+          completed: uploadedBytes,
+          total: totalUploadBytes,
+          unit: 'bytes',
+        })
       }
       if (hash.digest('hex') !== digest) {
         throw new WorkspaceFilesSyncError(
@@ -222,6 +241,7 @@ export async function syncWorkspaceFilesToTarget({
       await handle.close()
     }
   }
+  onProgress?.({ phase: 'finish', message: '校验并提交工作区文件暂存' })
   const finished = await client.workspaceFilesFinish(syncId)
   return {
     synced: true,
