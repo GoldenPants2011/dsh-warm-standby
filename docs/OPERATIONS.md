@@ -347,6 +347,7 @@ node src/cli.js activate --confirm --write-only `
 - 源端写栅栏或目标数据写入失败时，不会自动把源端恢复为 `active`。目标是保证不出现双写者；不要通过启动源端 DSH 来“恢复服务”。
 - 校验失败、目标 DSH 运行、备份缺失、会话阻断等应在修复原因后重试。已有源端 `fenced/owner=source` 且确认仍有效时，可按运行记录从未完成步骤继续；确认过期则需按当前状态重新准备或走正式回切/恢复流程。
 - 若目标声明失败，源端应保持 `fenced/owner=source`、目标保持 `standby`；检查目标备份和 apply 记录后，可在确认有效时重试“完成所有权翻转”。
+- 若“仅写入”在目标工作区文件写入计划阶段被阻断（`workspace_files_apply_plan_blocked`，未写入任何目标文件）而激活确认已过期，源端会停在 `fenced/owner=source`。修复阻断原因后，可在源端 06 阶段点击“解除源端写栅栏（未写入目标文件）”（或 `POST /api/activation/release-fence`，JSON `{"confirm":true}`）。该恢复只在最近一次激活于该阶段失败、运行记录的 activationId 与本机写栅栏匹配、目标端实时确认为同一代次 `standby/owner=source` 且双端角色校验通过时允许；它恢复源端 `active/owner=source`（代次不变、activationId 清空），不修改目标端数据或所有权。之后重新执行激活前准备；其他步骤失败仍按运行记录处理或走正式回切流程。
 - 不要手工编辑 `role-state.json`、`activation-run.json` 或备份文件来绕过检查；这可能导致双写者或不可恢复的目标数据覆盖。需要恢复角色时，使用正式回切流程或离线调查。
 
 ## 9. 回切

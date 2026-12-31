@@ -9,6 +9,7 @@ import {
   ACTIVATION_RUN_SCHEMA,
   ACTIVATION_RUN_LOCK_FILE,
   readActivationRun,
+  releaseFailedSourceFence,
   runSourceActivation,
 } from '../src/activation-run.js'
 import { RoleStateStore } from '../src/role-state.js'
@@ -471,4 +472,63 @@ test('activation runner refuses a concurrent run and keeps the existing run reco
   assert.equal(client.calls.length, 0)
   assert.deepEqual(await readActivationRun(fixture.stateDir), existing)
   assert.equal((await fixture.roleStore.read()).state, 'active')
+})
+
+async function writeFailedPlanRun(stateDir, activationId, { failedKey = 'workspace-files', failedCode = 'workspace_files_apply_plan_blocked' } = {}) {
+  await writeFile(path.join(stateDir, 'activation-run.json'), JSON.stringify({
+    schema: ACTIVATION_RUN_SCHEMA,
+    runId: 'failed-plan-run',
+    mode: 'write-only',
+    state: 'failed',
+    activationId,
+    error: { code: failedCode, message: '目标工作区文件写入计划被阻断', step: failedKey },
+    steps: [
+      { key: 'fence', label: '源端进入写栅栏', state: 'done' },
+      { key: failedKey, label: '目标端写入工作区文件', state: 'failed', error: { code: failedCode, message: '目标工作区文件写入计划被阻断', step: failedKey } },
+    ],
+  }, null, 2), 'utf8')
+}
+
+test('a failed source fence can be released only before any target write while target is same-generation standby', async t => {
+  const fixture = await setup(t, { fenced: true })
+  await writeFailedPlanRun(fixture.stateDir, fixture.confirmation.id)
+  const client = createClient()
+  const result = await releaseFailedSourceFence({
+    stateDir: fixture.stateDir,
+    roleStore: fixture.roleStore,
+    client,
+    confirm: true,
+    now: RUN_NOW,
+  })
+  assert.equal(result.roleState.state, 'active')
+  assert.equal(result.roleState.owner, 'source')
+  assert.equal(result.roleState.generation, 1)
+  const stored = await fixture.roleStore.read()
+  assert.equal(stored.state, 'active')
+  assert.equal(stored.activationId, null)
+  assert.equal(stored.generation, 1)
+  const run = await readActivationRun(fixture.stateDir)
+  assert.equal(run.state, 'failed')
+  assert.equal(run.fenceReleasedActivationId, fixture.confirmation.id)
+})
+
+test('fence release refuses later-step failures and a target that is not standby', async t => {
+  const laterFailure = await setup(t, { fenced: true })
+  await writeFailedPlanRun(laterFailure.stateDir, laterFailure.confirmation.id, { failedKey: 'dsh-data', failedCode: 'activation_apply_failed' })
+  await assert.rejects(
+    () => releaseFailedSourceFence({ stateDir: laterFailure.stateDir, roleStore: laterFailure.roleStore, client: createClient(), confirm: true }),
+    error => error instanceof ActivationRunError && error.code === 'activation_release_not_safe',
+  )
+  assert.equal((await laterFailure.roleStore.read()).state, 'fenced')
+
+  const targetActive = await setup(t, { fenced: true })
+  await writeFailedPlanRun(targetActive.stateDir, targetActive.confirmation.id)
+  const activeTargetClient = createClient({
+    targetRole: { schema: 'dsh-warm-standby/role-state@1', localRole: 'target', state: 'active', owner: 'target', generation: 1, activationId: null, updatedAt: CONFIRM_NOW.toISOString() },
+  })
+  await assert.rejects(
+    () => releaseFailedSourceFence({ stateDir: targetActive.stateDir, roleStore: targetActive.roleStore, client: activeTargetClient, confirm: true }),
+    error => error instanceof ActivationRunError && error.code === 'activation_release_target_not_standby',
+  )
+  assert.equal((await targetActive.roleStore.read()).state, 'fenced')
 })

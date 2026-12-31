@@ -111,6 +111,8 @@ test('serves the standalone shell and a read-only environment API', async t => {
   assert.match(scriptText, /业务工作区文件：源端盘点与推送暂存/)
   assert.match(scriptText, /激活前准备与只读预检（源端）/)
   assert.match(scriptText, /激活执行器（源端编排，目标端写入）与所有权翻转/)
+  assert.match(scriptText, /releaseFailedFence/)
+  assert.match(scriptText, /解除源端写栅栏（未写入目标文件）/)
   assert.match(scriptText, /仅写入（未翻转所有权）/)
   assert.match(scriptText, /phase-jump/)
   assert.match(scriptText, /back-to-top/)

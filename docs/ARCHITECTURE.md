@@ -298,6 +298,7 @@
 | Profile 与工作区文件 | `POST /api/profile/sync`、`POST /api/workspace-files/plan`、`POST /api/workspace-files/sync` |
 | 激活准备与执行 | `GET /api/activation/preflight`、`POST /api/activation/prepare`、`GET /api/activation/confirmation`、`POST /api/activation/execute`、`GET /api/activation/run` |
 | 单步与回切辅助 | `POST /api/activation/fence`、`POST /api/activation/claim` |
+| 写栅栏失败恢复 | `POST /api/activation/release-fence`（仅失败于写入计划阶段、未写入任何目标文件且目标端为同代次待命时允许，需 `confirm:true`） |
 | 配置、日志与健康 | `GET/POST /api/storage`、`GET /api/logs`、`GET /api/health` |
 
 目标端回环 API：

@@ -60,6 +60,9 @@ const state = {
   activationWritingOnly: false,
   activationWriteOnlyError: null,
   activationWriteOnlyResult: null,
+  activationReleasing: false,
+  activationReleaseError: null,
+  activationReleaseResult: null,
   preflight: null,
   preflightLoading: false,
   preflightError: null,
@@ -360,6 +363,7 @@ function isBusy() {
     || state.activationClaiming
     || state.activationExecuting
     || state.activationWritingOnly
+    || state.activationReleasing
     || state.preflightLoading
 }
 
@@ -748,6 +752,42 @@ async function loadActivationRun() {
     const payload = await response.json().catch(() => null)
     state.activationRun = payload?.run ?? null
   } catch {}
+}
+
+async function releaseFailedFence() {
+  if (isBusy()) return
+  if (!window.confirm('仅当最近一次激活在写入任何目标文件之前失败、且目标端仍为同一代次的待命角色时，才允许解除源端写栅栏。\n\n解除后源端恢复为 active/owner=source，代次不变；不会修改目标端数据或所有权。请确认两端 DSH 与所有写入任务都已停止。继续？')) return
+  state.activationReleasing = true
+  state.activationReleaseError = null
+  state.activationReleaseResult = null
+  render()
+  try {
+    const response = await fetch('/api/activation/release-fence', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `解除源端写栅栏失败（HTTP ${response.status}）。`)
+    }
+    state.activationReleaseResult = payload
+  } catch (error) {
+    state.activationReleaseError = error?.message ?? String(error)
+  } finally {
+    state.activationReleasing = false
+    render()
+  }
+  await loadStagingStatus()
+  await loadActivationConfirmation()
+  await loadActivationRun()
+  render()
 }
 
 async function executeActivation() {
@@ -2614,6 +2654,16 @@ function renderExecutorCard() {
   const local = roleState?.local ?? null
   const target = roleState?.target ?? null
   const run = state.activationRun
+  const failedStep = (run?.steps ?? []).find(step => step.state === 'failed')
+  const releaseEligible = run?.state === 'failed'
+    && failedStep?.key === 'workspace-files'
+    && failedStep?.error?.code === 'workspace_files_apply_plan_blocked'
+    && local?.state === 'fenced'
+    && local?.owner === 'source'
+    && target?.state === 'standby'
+    && target?.owner === 'source'
+    && local?.generation === target?.generation
+    && run?.activationId === local?.activationId
   const activationCompleted = local?.owner === 'target' || target?.owner === 'target' || target?.state === 'active'
   const badges = []
   if (local) {
@@ -2703,7 +2753,23 @@ function renderExecutorCard() {
       },
       state.activationClaiming ? '正在完成所有权翻转…' : '单步：完成所有权翻转',
     ),
+    releaseEligible && !activationCompleted
+      ? h(
+          'button',
+          {
+            className: 'btn',
+            type: 'button',
+            onClick: releaseFailedFence,
+            disabled: isBusy(),
+            title: '仅当最近一次激活在写入任何目标文件之前失败、目标端仍为同一代次待命时可用；恢复源端为活动写者，不修改目标端数据或所有权。',
+          },
+          state.activationReleasing ? '正在解除写栅栏…' : '解除源端写栅栏（未写入目标文件）',
+        )
+      : null,
   ))
+  if (releaseEligible) {
+    body.push(h('p', { className: 'card-footnote' }, '最近一次激活在目标工作区文件写入计划阶段失败，未写入任何目标文件，且激活确认可能已过期。修复阻断原因后，可点击“解除源端写栅栏”恢复源端为活动写者，再重新执行激活前准备；该操作不会修改目标端数据或所有权。'))
+  }
   body.push(h('p', { className: 'card-footnote' }, '如果源端应用会随 DSH 停止而退出，请在独立终端运行 node src/activate.js --confirm（状态目录、目标地址与连接密钥沿用源端配置）。也可加 --stop-source 让独立执行器在确认目标端待命后停止源端 DSH；必须从不受 DSH 管理的独立终端运行。'))
   if (state.activationExecuteError) {
     body.push(h('p', { className: 'card-footnote' }, `激活器失败：${state.activationExecuteError}`))
@@ -2746,10 +2812,17 @@ function renderExecutorCard() {
         step.error?.message ?? null,
       )),
     ))
-    if (run.error) {
-      const failedStep = (run.steps ?? []).find(step => step.state === 'failed' || step.key === run.error.step)
-      body.push(h('p', { className: 'card-footnote' }, `失败详情：${run.error.message ?? run.error.code}${run.error.step || failedStep?.label ? `（步骤 ${failedStep?.label ?? run.error.step}）` : ''}`))
+  if (run.error) {
+      const errorStep = failedStep ?? (run.steps ?? []).find(step => step.key === run.error.step)
+      body.push(h('p', { className: 'card-footnote' }, `失败详情：${run.error.message ?? run.error.code}${run.error.step || errorStep?.label ? `（步骤 ${errorStep?.label ?? run.error.step}）` : ''}`))
     }
+  }
+  if (state.activationReleaseError) {
+    body.push(h('p', { className: 'card-footnote' }, `解除源端写栅栏失败：${state.activationReleaseError}`))
+  }
+  if (state.activationReleaseResult) {
+    const released = state.activationReleaseResult
+    body.push(h('p', { className: 'card-footnote' }, `已解除源端写栅栏：源端 ${released.roleState?.state}/${released.roleState?.owner} · 代次 ${released.roleState?.generation}。目标端未被修改。可以重新执行激活前准备。`))
   }
   return card(
     {

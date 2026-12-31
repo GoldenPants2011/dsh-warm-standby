@@ -518,3 +518,108 @@ export async function runSourceActivation({
     }
   }
 }
+
+/**
+ * Release a source-side fence only for the narrow, verifiable case where the
+ * latest activation stopped at the target workspace-files plan before any
+ * target file was written. The target must still be the same-generation
+ * standby writer. This restores the pre-fence active source role without
+ * touching target data or ownership.
+ */
+export async function releaseFailedSourceFence({
+  stateDir,
+  roleStore,
+  client,
+  confirm = false,
+  now = new Date(),
+} = {}) {
+  if (confirm !== true) {
+    throw new ActivationRunError(
+      'activation_release_confirmation_required',
+      '解除源端写栅栏必须显式提交 confirm:true。',
+    )
+  }
+  if (typeof stateDir !== 'string' || !stateDir || !roleStore || !client) {
+    throw new ActivationRunError('activation_release_unavailable', '解除源端写栅栏所需的运行环境不可用。')
+  }
+  const role = await roleStore.ensure()
+  if (role.state !== 'fenced' || role.owner !== 'source') {
+    throw new ActivationRunError(
+      'activation_release_role_invalid',
+      `源端当前角色（${role.state}，所有者 ${role.owner}）不在可解除的写栅栏状态。`,
+    )
+  }
+  const run = await readActivationRun(stateDir)
+  if (!run || run.state !== 'failed') {
+    throw new ActivationRunError(
+      'activation_release_run_missing',
+      '没有可核对的失败激活记录，不能解除源端写栅栏。',
+    )
+  }
+  if (!run.activationId || role.activationId !== run.activationId) {
+    throw new ActivationRunError(
+      'activation_release_run_mismatch',
+      '当前写栅栏与最近一次失败的激活记录不匹配，不能解除源端写栅栏。',
+    )
+  }
+  const failed = (run.steps ?? []).find(step => step.state === 'failed')
+  const failureCode = failed?.error?.code ?? run.error?.code ?? null
+  if (!failed || failed.key !== 'workspace-files' || failureCode !== 'workspace_files_apply_plan_blocked') {
+    throw new ActivationRunError(
+      'activation_release_not_safe',
+      '只有最近一次激活在写入任何目标文件之前失败时，才允许解除源端写栅栏；其他失败请按运行记录处理或走正式回切流程。',
+    )
+  }
+  let ping
+  try {
+    ping = await client.ping({ sourceRole: roleStateSummary(role) })
+  } catch (error) {
+    throw new ActivationRunError(
+      'activation_release_target_unreachable',
+      `无法确认目标端状态：${error.message}`,
+      { cause: error },
+    )
+  }
+  const targetRole = ping?.roleState ?? null
+  if (
+    !targetRole
+    || targetRole.state !== 'standby'
+    || targetRole.owner !== 'source'
+    || targetRole.generation !== role.generation
+  ) {
+    throw new ActivationRunError(
+      'activation_release_target_not_standby',
+      '目标端当前不是同一代次的待命角色（standby/owner=source），不能解除源端写栅栏。',
+    )
+  }
+  if (ping?.roleCheck?.ok !== true) {
+    throw new ActivationRunError(
+      'activation_release_role_check_failed',
+      '双端角色校验未通过，不能解除源端写栅栏。',
+    )
+  }
+  const releasedAt = toIso(now)
+  const updated = await roleStore.write({
+    state: 'active',
+    owner: 'source',
+    generation: role.generation,
+    activationId: null,
+    updatedAt: releasedAt,
+  })
+  try {
+    await persistRun(stateDir, {
+      ...run,
+      fenceReleasedAt: releasedAt,
+      fenceReleasedReason: failureCode,
+      fenceReleasedActivationId: role.activationId,
+    })
+  } catch {
+    // The role state is already safely restored; the history annotation is best-effort.
+  }
+  return {
+    roleState: roleStateSummary(updated),
+    previousActivationId: role.activationId,
+    targetRole: roleStateSummary(targetRole),
+    fenceReleasedAt: releasedAt,
+  }
+}
