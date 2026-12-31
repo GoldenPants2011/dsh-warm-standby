@@ -66,6 +66,7 @@ export async function buildWorkspaceFileApplyPlan({
     .map(item => [item.workspaceId, item]))
   const blockers = []
   const workspaces = []
+  const excludedWorkspaces = []
   const objectExists = new Map()
   const operations = []
   const totals = {
@@ -80,6 +81,10 @@ export async function buildWorkspaceFileApplyPlan({
   for (const workspace of state.manifest.workspaces ?? []) {
     const mapping = mappingById.get(workspace.workspaceId)
     const title = workspace.title ?? mapping?.title ?? workspace.workspaceId
+    if (mapping?.mode === 'excluded') {
+      excludedWorkspaces.push({ workspaceId: workspace.workspaceId, title })
+      continue
+    }
     const item = {
       workspaceId: workspace.workspaceId,
       title,
@@ -90,7 +95,8 @@ export async function buildWorkspaceFileApplyPlan({
       unchanged: { files: 0, bytes: 0 },
     }
     if (!mapping || !['mapped', 'identity'].includes(mapping.mode) || !mapping.targetPath) {
-      blockers.push(blocker('workspace_files_mapping_unresolved', `工作区“${title}”缺少可用的本机目标路径。`))
+      const sourcePath = typeof mapping?.sourcePath === 'string' && mapping.sourcePath ? `（源路径 ${mapping.sourcePath}）` : ''
+      blockers.push(blocker('workspace_files_mapping_unresolved', `工作区“${title}”${sourcePath}缺少可用的本机目标路径。`))
       workspaces.push(item)
       continue
     }
@@ -195,10 +201,15 @@ export async function buildWorkspaceFileApplyPlan({
     generatedAt: now.toISOString(),
     ok: blockers.length === 0,
     blockers,
-    summary: { ...totals, targetOnlyNote: '未扫描/不删除目标目录中不在源端清单里的文件。' },
+    summary: {
+      ...totals,
+      excludedWorkspaces: excludedWorkspaces.length,
+      targetOnlyNote: '未扫描/不删除目标目录中不在源端清单里的文件。',
+    },
     workspaces,
+    excludedWorkspaces,
     ...(collectOperations ? { operations } : {}),
-    note: '只读落盘计划：仅比较目标映射目录现有文件与暂存清单，不写入、不删除任何目标文件。',
+    note: '只读比较计划：仅比较目标映射目录现有文件与暂存清单；已排除的工作区不参与后续写入；本计划不写入、不删除任何目标文件。',
   }
 }
 
@@ -246,9 +257,10 @@ export async function applyWorkspaceFilePlan({
     now,
   })
   if (!plan.ok) {
+    const details = plan.blockers.slice(0, 3).map(item => item.message ?? item.code).join('；')
     const error = new WorkspaceFilesApplyError(
       'workspace_files_apply_plan_blocked',
-      `工作区文件落盘计划存在 ${plan.blockers.length} 个阻断项，未写入任何目标文件。`,
+      `目标工作区文件写入计划存在 ${plan.blockers.length} 个阻断项，未写入任何目标文件。${details ? `阻断原因：${details}${plan.blockers.length > 3 ? '（仅显示前 3 项）' : ''}` : ''}`,
     )
     error.blockers = plan.blockers
     throw error

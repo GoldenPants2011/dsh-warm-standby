@@ -43,41 +43,41 @@ const FLOW_STAGES = [
   },
   {
     number: '02',
-    title: '清单、基线与增量',
+    title: '源端清单、基线与增量',
     owners: ['source'],
-    hint: '源端扫描会话/附件/工作区清单，校验 Zstd 帧与哈希并做增量检测。',
+    hint: '仅由源端执行：扫描源端会话/附件/工作区清单与增量，校验 Zstd 帧与哈希；本机目标端不生成源端基线。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '03',
-    title: '加密暂存同步',
+    title: '推送暂存到目标端',
     owners: ['source', 'target'],
-    hint: '通过加密链路把会话、Profile 与工作区文件同步到目标暂存并校验。',
+    hint: '源端发起推送，本机目标端接收并校验到暂存；不写本机活动 DSH 或工作区。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '04',
-    title: '路径映射与内容对齐',
+    title: '目标路径映射与内容对齐',
     owners: ['target'],
-    hint: '配置目标路径映射与排除项，预览会话改写并重写 workspace.json。',
+    hint: '在本机配置目标路径映射与排除项，预览会话改写并准备重写 workspace.json；不写活动 DSH。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '05',
-    title: '激活准备与备份',
+    title: '激活前准备与备份',
     owners: ['source', 'target'],
-    hint: '创建目标激活前备份，等待源端最终同步、预检与确认记录。',
+    hint: '本机目标端在本机 DSH 停止时创建激活前备份；源端负责最终同步、只读预检与确认记录。本阶段不写活动 DSH、不翻转角色。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '06',
-    title: '激活写入与所有权翻转',
+    title: '受控目标写入与所有权翻转',
     owners: ['source', 'target'],
-    hint: '应用工作区文件与目标 DSH 数据，并由源端触发代次 +1 的所有权翻转。',
+    hint: '本机目标端按源端激活器请求写入工作区文件与目标 DSH 数据；所有权翻转由源端声明，不会自动启动目标 DSH。',
     status: '已接入',
     tone: 'success',
   },
@@ -479,7 +479,7 @@ async function loadWorkspaceApplyPlan() {
       payload = null
     }
     if (!response.ok) {
-      throw new Error(payload?.message ?? `计算落盘计划失败（HTTP ${response.status}）。`)
+      throw new Error(payload?.message ?? `计算目标工作区文件写入计划失败（HTTP ${response.status}）。`)
     }
     state.workspaceApplyPlan = payload?.plan ?? null
   } catch (error) {
@@ -493,7 +493,7 @@ async function loadWorkspaceApplyPlan() {
 async function applyWorkspaceFilesFromUi() {
   const plan = state.workspaceApplyPlan
   if (state.applyingWorkspaceFiles || !plan?.ok) return
-  if (!window.confirm(`将把暂存的工作区文件写入目标映射目录：新增 ${plan.summary.add.files} 个、覆盖 ${plan.summary.overwrite.files} 个（覆盖前备份约 ${fmtBytes(plan.summary.overwrite.bytes)}）、保持不变 ${plan.summary.unchanged.files} 个。这是激活写入步骤，目标 DSH 必须已停止；确认继续？`)) return
+  if (!window.confirm(`将把暂存的工作区文件写入本机目标映射目录：新增 ${plan.summary.add.files} 个、覆盖 ${plan.summary.overwrite.files} 个（覆盖前备份约 ${fmtBytes(plan.summary.overwrite.bytes)}）、保持不变 ${plan.summary.unchanged.files} 个。已排除的工作区不参与写入；这是目标端激活写入步骤，目标 DSH 必须已停止。确认继续？`)) return
   state.applyingWorkspaceFiles = true
   state.workspaceApplyError = null
   state.workspaceApplyResult = null
@@ -513,7 +513,7 @@ async function applyWorkspaceFilesFromUi() {
     }
     if (!response.ok) {
       const blockers = (payload?.blockers ?? []).map(item => item.message ?? item.code).join('；')
-      throw new Error(`${payload?.message ?? `应用工作区文件失败（HTTP ${response.status}）。`}${blockers ? `：${blockers}` : ''}`)
+      throw new Error(`${payload?.message ?? `写入目标工作区文件失败（HTTP ${response.status}）。`}${blockers ? `：${blockers}` : ''}`)
     }
     state.workspaceApplyResult = payload?.result ?? null
   } catch (error) {
@@ -526,7 +526,7 @@ async function applyWorkspaceFilesFromUi() {
 
 async function applyActivationDshDataFromUi() {
   if (state.applyingDshData) return
-  if (!window.confirm('将把改写后的会话、attachments 与重写后的 workspace.json 应用到目标活动 DSH；旧数据会被保留在 activation-apply 与激活备份中，目标 DSH 必须已停止。确认继续？')) return
+  if (!window.confirm('将把改写后的会话、attachments 与重写后的 workspace.json 写入本机目标活动 DSH；旧数据会被保留在 activation-apply 与激活备份中，目标 DSH 必须已停止。确认继续？')) return
   state.applyingDshData = true
   state.dshDataApplyError = null
   state.dshDataApplyResult = null
@@ -546,7 +546,7 @@ async function applyActivationDshDataFromUi() {
     }
     if (!response.ok) {
       const blockers = (payload?.blockers ?? []).map(item => item.message ?? item.code).join('；')
-      throw new Error(`${payload?.message ?? `应用目标 DSH 数据失败（HTTP ${response.status}）。`}${blockers ? `：${blockers}` : ''}`)
+      throw new Error(`${payload?.message ?? `写入目标 DSH 数据失败（HTTP ${response.status}）。`}${blockers ? `：${blockers}` : ''}`)
     }
     state.dshDataApplyResult = payload?.result ?? null
   } catch (error) {
@@ -583,7 +583,7 @@ function renderHeader(data) {
       h(
         'p',
         { className: 'page-subtitle' },
-        '目标端独立界面 · 只接收源端发起的加密暂存快照；激活写入需明确确认且目标 DSH 保持停止 · 角色状态、路径映射、会话预览、写入与所有权翻转已接入；启动目标 DSH 尚未接入。',
+        '本页是目标端（本机）界面：只接收源端推送的暂存快照并校验；目标工作区与目标 DSH 数据写入都在本页显式确认后执行，写入期间目标 DSH 必须保持停止。应用不会启动目标 DSH；所有权翻转由源端声明。',
       ),
     ),
     h(
@@ -1158,7 +1158,7 @@ function renderWorkspaceApplyCard() {
   const plan = state.workspaceApplyPlan
   const badges = []
   if (state.workspaceApplyPlanLoading) badges.push(badge('计算中', 'neutral'))
-  else if (plan) badges.push(badge(plan.ok ? '落盘计划就绪' : '落盘计划有阻断', plan.ok ? 'success' : 'error'))
+  else if (plan) badges.push(badge(plan.ok ? '写入计划就绪' : '写入计划有阻断', plan.ok ? 'success' : 'error'))
   else badges.push(badge('尚未计算', 'neutral'))
   const body = []
   if (state.workspaceApplyPlanError) {
@@ -1169,7 +1169,8 @@ function renderWorkspaceApplyCard() {
     body.push(h(
       'div',
       { className: 'kv-list' },
-      kv('落盘范围', `${numberFormatter.format(summary.workspaces)} 个工作区 · ${numberFormatter.format(summary.files)} 个文件`),
+      kv('写入范围（不含已排除工作区）', `${numberFormatter.format(summary.workspaces)} 个工作区 · ${numberFormatter.format(summary.files)} 个文件`),
+      kv('已排除（不参与写入）', `${numberFormatter.format(summary.excludedWorkspaces ?? 0)} 个工作区`),
       kv('新增', `${numberFormatter.format(summary.add.files)} 个文件 · ${fmtBytes(summary.add.bytes)}`),
       kv('覆盖', `${numberFormatter.format(summary.overwrite.files)} 个文件 · 将先备份现有 ${fmtBytes(summary.overwrite.bytes)}`),
       kv('保持不变', `${numberFormatter.format(summary.unchanged.files)} 个文件 · ${fmtBytes(summary.unchanged.bytes)}`),
@@ -1183,7 +1184,7 @@ function renderWorkspaceApplyCard() {
         h(
           'div',
           { className: 'alert-body' },
-          h('strong', null, `落盘阻断项（${plan.blockers.length}）`),
+          h('strong', null, `写入计划阻断项（${plan.blockers.length}）`),
           h('ul', { className: 'warning-list' }, plan.blockers.map(item => h('li', null, item.message ?? item.code))),
         ),
       ))
@@ -1198,6 +1199,9 @@ function renderWorkspaceApplyCard() {
       ))
     }
     body.push(rows)
+    if (plan.excludedWorkspaces?.length) {
+      body.push(h('p', { className: 'card-footnote' }, `已排除不参与写入的工作区：${plan.excludedWorkspaces.map(item => `“${item.title}”`).join('、')}（由路径映射配置的排除项决定）。`))
+    }
     body.push(h('p', { className: 'card-footnote' }, plan.note ?? ''))
   }
   body.push(h(
@@ -1205,8 +1209,8 @@ function renderWorkspaceApplyCard() {
     { className: 'manifest-actions' },
     h(
       'button',
-      { className: 'btn btn-primary', type: 'button', onClick: loadWorkspaceApplyPlan, disabled: state.workspaceApplyPlanLoading, title: '只读比较暂存清单与目标映射目录，得到新增/覆盖/不变数量；不写目标文件。' },
-      state.workspaceApplyPlanLoading ? '正在计算…' : (plan ? '重新计算落盘计划' : '计算工作区文件落盘计划（只读）'),
+      { className: 'btn btn-primary', type: 'button', onClick: loadWorkspaceApplyPlan, disabled: state.workspaceApplyPlanLoading, title: '只读比较暂存清单与本机目标映射目录，得到新增/覆盖/不变数量；不写目标文件，已排除的工作区不参与。' },
+      state.workspaceApplyPlanLoading ? '正在计算…' : (plan ? '重新计算写入计划' : '计算目标工作区文件写入计划（只读）'),
     ),
     h(
       'button',
@@ -1217,28 +1221,28 @@ function renderWorkspaceApplyCard() {
         disabled: state.applyingWorkspaceFiles || state.workspaceApplyPlanLoading || !plan?.ok,
         title: '把暂存工作区文件写入目标映射目录；仅建议在源端已写栅栏并停止写入后使用，本按钮不会改变角色。',
       },
-      state.applyingWorkspaceFiles ? '正在写入工作区文件…' : '应用工作区文件（先备份覆盖项）',
+      state.applyingWorkspaceFiles ? '正在写入目标工作区文件…' : '写入目标工作区文件（先备份覆盖项）',
     ),
-    h('span', { className: 'muted small' }, '计算计划为只读；应用时会先备份将被覆盖的目标文件，写入后逐文件校验，失败时回滚已写入项；不删除目标目录中未列入源端清单的文件。'),
+    h('span', { className: 'muted small' }, '计算计划为只读；写入时会先备份将被覆盖的目标文件，写完逐文件校验，失败时回滚已写入项；已排除的工作区不参与写入，不删除目标目录中未列入源端清单的文件。'),
   ))
-  body.push(h('p', { className: 'card-footnote' }, '此按钮只写目标工作区文件，不写会话/附件/workspace.json，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已进入写栅栏并停止写入；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一完成工作区与 DSH 数据两步写入。'))
+  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标工作区文件，不写会话/附件/workspace.json，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已进入写栅栏并停止写入；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一完成工作区与 DSH 数据两步写入。'))
   if (state.workspaceApplyError) {
-    body.push(h('p', { className: 'card-footnote' }, `应用工作区文件失败：${state.workspaceApplyError}`))
+    body.push(h('p', { className: 'card-footnote' }, `写入目标工作区文件失败：${state.workspaceApplyError}`))
   }
   if (state.workspaceApplyResult) {
     const result = state.workspaceApplyResult
     body.push(h(
       'p',
       { className: 'card-footnote' },
-      `已应用工作区文件：新增 ${result.addedFiles} 个 · 覆盖 ${result.overwrittenFiles} 个 · 不变 ${result.unchangedFiles} 个 · 写入 ${fmtBytes(result.bytesWritten)} · 覆盖备份 ${result.backupName}`,
+      `已写入目标工作区文件：新增 ${result.addedFiles} 个 · 覆盖 ${result.overwrittenFiles} 个 · 不变 ${result.unchangedFiles} 个 · 写入 ${fmtBytes(result.bytesWritten)} · 覆盖备份 ${result.backupName}`,
     ))
   }
   return card(
     {
       stage: '06',
-      title: '工作区文件落盘与应用',
+      title: '写入目标工作区文件',
       badges,
-      note: '先只读比较暂存清单与目标映射目录，再由确认按钮或激活器应用写入；未扫描、也不会删除目标目录中不在源端清单里的文件。',
+      note: '目标端激活写入步骤，仅在本机执行：先只读比较暂存清单与目标映射目录，再显式确认写入；不写会话/附件/workspace.json，不改角色。已排除的工作区不参与；不会删除目标目录中不在源端清单里的文件。',
     },
     ...body,
   )
@@ -1254,7 +1258,7 @@ function renderDshDataApplyCard(data) {
   body.push(h(
     'div',
     { className: 'kv-list' },
-    kv('将应用', '改写后的会话（按目标分组）、attachments 与重写后的 workspace.json'),
+    kv('将写入', '改写后的会话（按目标分组）、attachments 与重写后的 workspace.json'),
     kv('要求', '目标 DSH 进程为 0、目标角色 standby、已有激活备份；会替换目标活动 DSH 的 sessions/attachments/workspace.json'),
     kv('旧数据保留', '移动到接收端状态目录 activation-apply/<运行>/old，并保留激活备份'),
     kv('当前会话预览', data.sessionAlignment?.summary
@@ -1273,28 +1277,28 @@ function renderDshDataApplyCard(data) {
         disabled: state.applyingDshData || !backup,
         title: !backup ? '请先创建激活前备份' : '会替换目标活动 DSH 数据',
       },
-      state.applyingDshData ? '正在应用目标 DSH 数据…' : '应用目标 DSH 数据（会话/附件/workspace.json）',
+      state.applyingDshData ? '正在写入目标 DSH 数据…' : '写入目标 DSH 数据（会话/附件/workspace.json）',
     ),
     h('span', { className: 'muted small' }, '会先构建并校验完整新数据再切换；失败会尝试恢复旧数据。不会启动目标 DSH，也不会翻转角色。'),
   ))
-  body.push(h('p', { className: 'card-footnote' }, '此按钮只应用目标 DSH 数据，不写目标工作区文件，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已写栅栏并停止写入、目标 DSH 已停止；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一执行，之后再单独完成所有权翻转。'))
+  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标 DSH 数据，不写目标工作区文件，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已写栅栏并停止写入、目标 DSH 已停止；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一执行，之后再单独完成所有权翻转。'))
   if (state.dshDataApplyError) {
-    body.push(h('p', { className: 'card-footnote' }, `应用目标 DSH 数据失败：${state.dshDataApplyError}`))
+    body.push(h('p', { className: 'card-footnote' }, `写入目标 DSH 数据失败：${state.dshDataApplyError}`))
   }
   if (state.dshDataApplyResult) {
     const result = state.dshDataApplyResult
     body.push(h(
       'p',
       { className: 'card-footnote' },
-      `目标 DSH 数据已应用：${numberFormatter.format(result.sessions ?? 0)} 个会话 · 跳过 ${numberFormatter.format(result.sessionsSkipped ?? 0)} 个 · 运行 ${result.runId ?? '—'}`,
+      `已写入目标 DSH 数据：${numberFormatter.format(result.sessions ?? 0)} 个会话 · 跳过 ${numberFormatter.format(result.sessionsSkipped ?? 0)} 个 · 运行 ${result.runId ?? '—'}`,
     ))
   }
   return card(
     {
       stage: '06',
-      title: '目标 DSH 数据应用（会话/附件/workspace.json）',
+      title: '写入目标 DSH 数据（会话/附件/workspace.json）',
       badges,
-      note: '激活写入阶段：把暂存快照的会话、attachments 与重写后的 workspace.json 切换到目标活动 DSH；不会启动 DSH 或翻转所有权。',
+      note: '目标端激活写入步骤，仅在本机执行：把暂存快照中改写后的会话、attachments 与重写后的 workspace.json 写入目标活动 DSH；不写目标工作区文件，不会启动 DSH 或翻转所有权。',
     },
     ...body,
   )
@@ -1455,7 +1459,7 @@ function renderFlowChain(currentIndex) {
       h('span', { className: 'flow-chain-label' }, '双端时序'),
       h('span', { className: 'flow-chain-current' }, `当前：${currentStage.number} ${currentStage.title}`),
       h('span', { className: 'flow-owner' }, ownerLabel),
-      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应，仅显示该端参与的步骤'),
+      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应；源端槽位是源端职责，目标端槽位是目标端职责。'),
     ),
     ...lanes,
   )
@@ -1494,7 +1498,7 @@ function renderRoadmapCard() {
       title: '流程总览（01–07 阶段）',
       className: 'flow-overview-card',
       badges: [badge('按阶段推进', 'brand')],
-      note: '按 01–07 顺序推进：接收、暂存、路径映射、激活准备与备份、写入与所有权翻转已接入；07 启动目标 DSH 与验证尚未接入，仍需在目标交互式桌面完成。顶部双端时序显示每个阶段由源端、目标端还是双端执行。',
+      note: '按 01–07 顺序推进：接收、暂存、路径映射、激活前准备与备份、目标写入与所有权翻转已接入；07 启动目标 DSH 与验证尚未接入，仍需在目标交互式桌面完成。顶部双端时序按源端职责与目标端职责分列；本页是目标端界面，源端负责扫描、推送暂存与发起激活。',
     },
     renderFlowOverview(),
   )

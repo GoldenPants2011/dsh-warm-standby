@@ -493,7 +493,7 @@ export function createReceiverServer({
               confirm: true,
               probe: () => probe({ dshExecutable }),
             })
-            await activityLog.action('activation.workspace_apply', '链接触发目标工作区文件应用', {
+          await activityLog.action('activation.workspace_apply', '链接触发目标工作区文件写入', {
               activationId,
               addedFiles: record.addedFiles,
               overwrittenFiles: record.overwrittenFiles,
@@ -521,7 +521,7 @@ export function createReceiverServer({
               confirm: true,
               probe: () => probe({ dshExecutable }),
             })
-            await activityLog.action('activation.dsh_apply', '链接触发目标 DSH 数据应用', {
+          await activityLog.action('activation.dsh_apply', '链接触发目标 DSH 数据写入', {
               activationId,
               runId: record.runId,
               sessions: record.sessions,

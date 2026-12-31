@@ -89,6 +89,27 @@ test('workspace apply plan reports add, overwrite, unchanged and never writes ta
   assert.match(plan.note, /不写入/)
 })
 
+test('workspace apply plan skips target-excluded workspaces instead of blocking', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-apply-plan-excluded-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await createFixture(root)
+  const plan = await buildWorkspaceFileApplyPlan({
+    stateDir: fixture.stateDir,
+    objectsRoot: fixture.objectsRoot,
+    collectOperations: true,
+    mappingView: {
+      workspaces: [{ workspaceId: 'w1', title: 'Workspace one', mode: 'excluded', excluded: true, targetPath: null }],
+    },
+  })
+  assert.equal(plan.ok, true)
+  assert.equal(plan.blockers.length, 0)
+  assert.equal(plan.summary.workspaces, 0)
+  assert.equal(plan.summary.files, 0)
+  assert.equal(plan.summary.excludedWorkspaces, 1)
+  assert.deepEqual(plan.excludedWorkspaces, [{ workspaceId: 'w1', title: 'Workspace one' }])
+  assert.deepEqual(plan.operations, [])
+})
+
 test('workspace apply plan reports missing objects, missing mapping, missing target root and conflicts', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-apply-plan-block-'))
   t.after(() => rm(root, { recursive: true, force: true }))

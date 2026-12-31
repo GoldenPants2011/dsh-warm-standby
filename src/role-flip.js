@@ -93,7 +93,7 @@ export async function claimTargetOwnership({
   if (!applyRun || !workspaceApplyRun) {
     throw new RoleFlipError(
       ROLE_FLIP_ERROR_CODES.notApplied,
-      '目标端尚未完成工作区文件应用和目标 DSH 数据应用，不能接管所有权。',
+        '目标端尚未完成工作区文件写入和目标 DSH 数据写入，不能接管所有权。',
     )
   }
   let probeResult

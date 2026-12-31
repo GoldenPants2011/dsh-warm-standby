@@ -277,7 +277,7 @@ export function createReceiverUiServer({
                   : isStorageApi
                     ? '热备目录配置接口只支持 GET 与 POST。'
                     : isWorkspaceApplyPlanApi
-                      ? '工作区文件落盘计划接口只支持 POST。'
+        ? '目标工作区文件写入计划接口只支持 POST。'
                       : isWorkspaceApplyApi
                         ? '应用工作区文件接口只支持 POST。'
                         : isActivationApplyApi
@@ -703,7 +703,7 @@ export function createReceiverUiServer({
         if (!contentType.includes('application/json')) {
           sendJson(response, 415, {
             error: 'unsupported_media_type',
-            message: '计算工作区文件落盘计划需要 application/json。',
+            message: '计算目标工作区文件写入计划需要 application/json。',
           })
           return
         }
@@ -712,7 +712,7 @@ export function createReceiverUiServer({
           const body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
           if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid')
         } catch {
-          sendJson(response, 400, { error: 'invalid_json', message: '工作区文件落盘计划请求不是有效 JSON 对象。' })
+          sendJson(response, 400, { error: 'invalid_json', message: '目标工作区文件写入计划请求不是有效 JSON 对象。' })
           return
         }
         const state = await receiver.readState()
@@ -726,7 +726,7 @@ export function createReceiverUiServer({
           })
         } catch (error) {
           if (error instanceof WorkspaceFilesApplyError) {
-            await activityLog.action('workspace_files.apply_plan_blocked', '计算工作区文件落盘计划失败', {
+            await activityLog.action('workspace_files.apply_plan_blocked', '计算目标工作区文件写入计划失败', {
               code: error.code,
               message: error.message,
             })
@@ -735,7 +735,7 @@ export function createReceiverUiServer({
           }
           throw error
         }
-        await activityLog.action('workspace_files.apply_plan', '计算工作区文件落盘计划（只读）', {
+        await activityLog.action('workspace_files.apply_plan', '计算目标工作区文件写入计划（只读）', {
           ok: plan.ok,
           workspaces: plan.summary.workspaces,
           files: plan.summary.files,

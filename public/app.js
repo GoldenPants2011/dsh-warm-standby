@@ -78,41 +78,41 @@ const FLOW_STAGES = [
   },
   {
     number: '02',
-    title: '清单、基线与增量',
+    title: '源端清单、基线与增量',
     owners: ['source'],
-    hint: '扫描会话/附件/工作区清单，校验 Zstd 帧与哈希，建立本地基线与增量检测。',
+    hint: '仅在本机源端执行：扫描会话/附件/工作区清单，校验 Zstd 帧与哈希；基线只保存在源端，不写目标端。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '03',
-    title: '加密暂存同步',
+    title: '推送暂存到目标端',
     owners: ['source', 'target'],
-    hint: '通过加密链路把会话、Profile 与工作区文件同步到目标暂存并校验。',
+    hint: '由本机源端发起：通过加密链路把会话、Profile 与工作区文件推送到目标暂存，由目标端接收并校验；不写目标活动 DSH 或工作区。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '04',
-    title: '路径映射与内容对齐',
+    title: '目标路径映射与内容对齐',
     owners: ['target'],
-    hint: '配置目标路径映射与排除项，预览会话改写并重写 workspace.json。',
+    hint: '由目标端配置目标路径映射与排除项；源端只读检查映射以及会话/workspace.json 重写准备情况。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '05',
-    title: '激活准备与备份',
+    title: '激活前准备与备份',
     owners: ['source', 'target'],
-    hint: '执行最终同步与激活预检并生成确认记录；目标端需另行创建激活前备份。',
+    hint: '源端执行最终同步、只读预检并生成限时确认；目标端在本机 DSH 停止时单独创建激活前备份。本阶段不写目标活动数据、不翻转角色。',
     status: '已接入',
     tone: 'success',
   },
   {
     number: '06',
-    title: '激活写入与所有权翻转',
+    title: '受控目标写入与所有权翻转',
     owners: ['source', 'target'],
-    hint: '停止源端写入后由激活器按序执行写栅栏、目标端工作区文件与 DSH 数据应用，代次 +1 翻转所有权。',
+    hint: '源端激活器编排：源端写栅栏，目标端写入工作区文件与目标 DSH 数据，随后声明所有权翻转（代次 +1）；不会自动启动目标 DSH。',
     status: '已接入',
     tone: 'success',
   },
@@ -752,7 +752,7 @@ async function loadActivationRun() {
 
 async function executeActivation() {
   if (isBusy()) return
-  if (!window.confirm('激活器将按顺序执行：确认源端 DSH 已停止 → 源端写栅栏 → 目标端应用工作区文件（覆盖前备份）→ 目标端应用 DSH 数据（旧数据保留）→ 所有权翻转（目标端 active）。\n\n请确认源端 DSH 与所有写入任务已停止、目标 DSH 保持停止、激活确认有效。此操作会改变目标活动数据和两端角色，不会自动启动目标 DSH。继续？')) return
+  if (!window.confirm('激活器将按顺序执行：确认源端 DSH 已停止 → 源端写栅栏 → 目标端写入工作区文件（覆盖前备份）→ 目标端写入目标 DSH 数据（旧数据保留）→ 所有权翻转（目标端 active）。\n\n请确认源端 DSH 与所有写入任务已停止、目标 DSH 保持停止、激活确认有效。此操作会改变目标活动数据和两端角色，不会自动启动目标 DSH。继续？')) return
   state.activationExecuting = true
   state.activationExecuteError = null
   state.activationExecuteResult = null
@@ -792,7 +792,7 @@ async function executeActivation() {
 
 async function writeOnlyActivation() {
   if (isBusy()) return
-  if (!window.confirm('仅写入目标数据（不翻转所有权）将按顺序执行：校验激活确认与目标端待命 → 确认源端 DSH 已停止 → 源端写栅栏 → 目标端应用工作区文件（覆盖前备份）→ 目标端应用 DSH 数据（旧数据保留），然后停止。\n\n目标端会保持待命，源端会保持 fenced/owner=source；不会翻转所有权，不会启动目标 DSH，也不会自动停源。完成后需要再点击“单步：完成所有权翻转”。\n\n请确认源端 DSH 与所有写入任务已停止、目标 DSH 保持停止、激活确认有效。继续？')) return
+  if (!window.confirm('仅写入目标数据（不翻转所有权）将按顺序执行：校验激活确认与目标端待命 → 确认源端 DSH 已停止 → 源端写栅栏 → 目标端写入工作区文件（覆盖前备份）→ 目标端写入目标 DSH 数据（旧数据保留），然后停止。\n\n目标端会保持待命，源端会保持 fenced/owner=source；不会翻转所有权，不会启动目标 DSH，也不会自动停源。完成后需要再点击“单步：完成所有权翻转”。\n\n请确认源端 DSH 与所有写入任务已停止、目标 DSH 保持停止、激活确认有效。继续？')) return
   state.activationWritingOnly = true
   state.activationWriteOnlyError = null
   state.activationWriteOnlyResult = null
@@ -1038,7 +1038,7 @@ function renderHeader(data) {
       h(
         'p',
         { className: 'page-subtitle' },
-        '本机环境检测、清单与增量检测 · 目标端加密暂存与校验。激活准备、受控激活执行器（写栅栏、目标写入与所有权翻转）已接入；自动停源与启动目标 DSH 尚未接入。',
+        '本页是源端（本机）界面：清单扫描、推送暂存、激活前只读预检与激活编排都在本机点击；目标工作区文件与目标 DSH 数据由目标端执行写入。应用不会启动目标 DSH。',
       ),
     ),
     h(
@@ -2299,7 +2299,7 @@ function renderStagingCard() {
       { className: 'manifest-actions' },
       h(
         'button',
-        { className: 'btn', type: 'button', onClick: loadStagingStatus, disabled: isBusy() || state.stagingLoading, title: '重新读取目标接收端的角色、暂存与一致性状态；只读。' },
+        { className: 'btn', type: 'button', onClick: loadStagingStatus, disabled: isBusy() || state.stagingLoading, title: '重新读取对端接收端的角色、暂存与一致性状态；只读。' },
         state.stagingLoading ? '刷新中…' : '刷新目标状态',
       ),
       h(
@@ -2309,9 +2309,9 @@ function renderStagingCard() {
           type: 'button',
           onClick: syncStaging,
           disabled: isBusy() || state.stagingLoading || staging.online !== true,
-          title: '通过加密链路把当前源端清单和差异同步到目标暂存；不写目标活动 DSH 或工作区。',
+          title: '由本机源端发起：通过加密链路把当前源端清单和差异推送到目标暂存；不写目标活动 DSH 或工作区。',
         },
-        state.stagingSyncing ? '正在同步…' : '同步到目标暂存',
+        state.stagingSyncing ? '正在推送…' : '推送到目标暂存',
       ),
       h(
         'button',
@@ -2320,9 +2320,9 @@ function renderStagingCard() {
           type: 'button',
           onClick: syncProfile,
           disabled: isBusy() || state.stagingLoading || staging.online !== true,
-          title: '只把 Profile 插件投影同步到目标暂存；不安装、不写目标活动 Profile，不含凭据与配置。',
+          title: '只把 Profile 插件投影推送到目标暂存；不安装、不写目标活动 Profile，不含凭据与配置。',
         },
-        state.profileSyncing ? '正在同步 Profile…' : '同步 Profile 插件',
+        state.profileSyncing ? '正在推送 Profile…' : '推送 Profile 插件',
       ),
       h('span', { className: 'muted small' }, '会话/附件只传清单差异；Profile 只同步 package.json 投影与 node_modules，排除旧迁移插件、凭据与配置；目标端只写暂存并独立校验。'),
     ))
@@ -2357,9 +2357,9 @@ function renderStagingCard() {
   return card(
     {
       stage: '03',
-      title: '目标端暂存同步',
       badges,
-      note: '目标端运行同一独立应用的接收端，不启动 DSH；链路使用共享密钥加密，目标端只写暂存快照并校验会话帧、附件哈希和 workspace.json。当前只做暂存同步与角色校验，不停源或翻转。',
+      title: '推送暂存到目标端（源端发起）',
+      note: '由本机源端发起推送；目标端运行同一独立应用的接收端，不启动 DSH。链路使用共享密钥加密，目标端只写暂存快照并校验会话帧、附件哈希和 workspace.json；不写目标活动 DSH 或工作区，不停源、不翻转所有权。',
     },
     ...body,
   )
@@ -2597,9 +2597,9 @@ function renderActivationCard() {
   return card(
     {
       stage: '05',
-      title: '激活准备与预检',
+      title: '激活前准备与只读预检（源端）',
       badges,
-      note: '单写者约束：同一时刻只有一个活动写者。本阶段负责最终同步、预检与确认记录；写入与所有权翻转由 06 阶段激活器显式确认后执行，不会自动停源或启动目标 DSH。',
+      note: '单写者约束：同一时刻只有一个活动写者。本阶段由本机源端执行最终同步、只读预检与确认记录，不写目标活动数据、不停源、不翻转所有权；目标端激活前备份需在对端界面单独创建。写入与所有权翻转由 06 阶段激活器显式确认后执行，不会自动启动目标 DSH。',
     },
     ...body,
   )
@@ -2642,8 +2642,8 @@ function renderExecutorCard() {
   body.push(h(
     'div',
     { className: 'kv-list' },
-    kv('执行顺序', '确认源端 DSH 已停止 → 源端写栅栏 → 目标端应用工作区文件 → 目标端应用 DSH 数据 → 所有权翻转'),
-    kv('前置条件', '激活确认有效；目标端为待命角色且已有激活前备份；界面执行器要求源端与目标端 DSH 进程数均为 0；落盘计划与会话对齐无阻断'),
+    kv('执行顺序', '确认源端 DSH 已停止 → 源端写栅栏 → 目标端写入工作区文件 → 目标端写入目标 DSH 数据 → 所有权翻转'),
+    kv('前置条件', '激活确认有效；目标端为待命角色且已有激活前备份；界面执行器要求源端与目标端 DSH 进程数均为 0；目标工作区文件写入计划与会话对齐无阻断'),
     kv('不会自动做', '界面执行器不会停止源端 DSH，也不会启动目标 DSH；不会删除目标目录中未列入源端清单的文件；旧数据保留在激活备份与 activation-apply 目录'),
     kv('仅写入（不翻转）', '执行写栅栏、目标工作区文件写入与目标 DSH 数据写入后停止；目标端保持待命，源端保持 fenced/owner=source；之后可再点“单步：完成所有权翻转”'),
     kv('单步写栅栏', '只修改本机源端角色为 fenced/owner=source，不写对端、不翻转所有权；目标写入与翻转由后续单步或完整激活器执行'),
@@ -2747,15 +2747,16 @@ function renderExecutorCard() {
       )),
     ))
     if (run.error) {
-      body.push(h('p', { className: 'card-footnote' }, `失败详情：${run.error.message ?? run.error.code}${run.error.step ? `（步骤 ${run.error.step}）` : ''}`))
+      const failedStep = (run.steps ?? []).find(step => step.state === 'failed' || step.key === run.error.step)
+      body.push(h('p', { className: 'card-footnote' }, `失败详情：${run.error.message ?? run.error.code}${run.error.step || failedStep?.label ? `（步骤 ${failedStep?.label ?? run.error.step}）` : ''}`))
     }
   }
   return card(
     {
       stage: '06',
-      title: '激活执行器与所有权翻转',
+      title: '激活执行器（源端编排，目标端写入）与所有权翻转',
       badges,
-      note: '支持完整流程，或仅写入目标数据（写栅栏、目标工作区文件应用、目标 DSH 数据应用后停止，不翻转所有权）；两者均需显式确认，任一步失败会停止并保留运行记录。',
+      note: '由本机源端编排：支持完整流程，或仅写入目标数据（写栅栏、目标端写入工作区文件、目标端写入目标 DSH 数据后停止，不翻转所有权）；两者均需显式确认，任一步失败会停止并保留运行记录。',
     },
     ...body,
   )
@@ -2823,29 +2824,29 @@ function renderWorkspaceFilesCard() {
         type: 'button',
         onClick: syncWorkspaceFiles,
         disabled: isBusy() || state.staging?.online !== true,
-        title: '把选中的工作区文件同步到目标暂存；不写目标活动工作区，源端进入写栅栏后会拒绝同步。',
+        title: '由本机源端把选中的工作区文件推送到目标暂存；不写目标活动工作区，源端进入写栅栏后会拒绝推送。',
       },
-      state.workspaceSyncing ? '正在同步工作区文件…' : '同步工作区文件到目标暂存',
+      state.workspaceSyncing ? '正在推送工作区文件…' : '推送工作区文件到目标暂存',
     ),
-    h('span', { className: 'muted small' }, '盘点只读元数据；同步只写目标暂存，不写活动工作区。完整镜像包含被 .gitignore 忽略的依赖、构建产物、缓存、临时文件及凭据/私钥；只跳过符号链接/目录联接与特殊文件；_work 默认不选。大目录或大文件同步可能需要数分钟。'),
+    h('span', { className: 'muted small' }, '盘点只读元数据；推送只写目标暂存，不写目标活动工作区，目标端文件由目标端界面或激活器稍后显式写入映射目录。完整镜像包含被 .gitignore 忽略的依赖、构建产物、缓存、临时文件及凭据/私钥；只跳过符号链接/目录联接与特殊文件；_work 默认不选。大目录或大文件传输可能需要数分钟。'),
   ))
   if (state.workspaceSyncError) {
-    body.push(h('p', { className: 'card-footnote' }, `工作区文件同步失败：${state.workspaceSyncError}`))
+    body.push(h('p', { className: 'card-footnote' }, `工作区文件推送失败：${state.workspaceSyncError}`))
   }
   if (state.workspaceSyncResult) {
     const result = state.workspaceSyncResult
     body.push(h(
       'p',
       { className: 'card-footnote' },
-      `工作区文件已同步到目标暂存：${numberFormatter.format(result.files ?? 0)} 个文件 · ${fmtBytes(result.totalBytes ?? 0)} · 新上传 ${numberFormatter.format(result.uploadedObjects ?? 0)} 个对象（${fmtBytes(result.uploadedBytes ?? 0)}）· 复用 ${numberFormatter.format(result.reusedObjects ?? 0)} 个对象。`,
+      `工作区文件已推送到目标暂存：${numberFormatter.format(result.files ?? 0)} 个文件 · ${fmtBytes(result.totalBytes ?? 0)} · 新上传 ${numberFormatter.format(result.uploadedObjects ?? 0)} 个对象（${fmtBytes(result.uploadedBytes ?? 0)}）· 复用 ${numberFormatter.format(result.reusedObjects ?? 0)} 个对象。`,
     ))
   }
   return card(
     {
       stage: '03',
-      title: '业务工作区文件盘点与同步计划',
+      title: '业务工作区文件：源端盘点与推送暂存',
       badges,
-      note: '按完整镜像策略盘点各工作区普通文件：文件内容尚未读取或传输，盘点结果仅用于确认同步范围与 _work 的显式勾选。目标端将保存与源端相同的普通文件，请确保两端处在同一信任边界内。',
+      note: '本机源端按完整镜像策略盘点各工作区普通文件，并把选中文件推送到目标暂存：盘点只读元数据，推送不写目标工作区文件。目标端后续由目标端界面或源端激活器写入映射目录；目标端将保存与源端相同的普通文件，请确保两端处在同一信任边界内。',
     },
     ...body,
   )
@@ -3016,7 +3017,7 @@ function renderFlowChain(currentIndex) {
       h('span', { className: 'flow-chain-label' }, '双端时序'),
       h('span', { className: 'flow-chain-current' }, `当前：${currentStage.number} ${currentStage.title}`),
       h('span', { className: 'flow-owner' }, ownerLabel),
-      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应，仅显示该端参与的步骤'),
+      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应；源端槽位是源端职责，目标端槽位是目标端职责。'),
     ),
     ...lanes,
   )
@@ -3055,7 +3056,7 @@ function renderRoadmap() {
       title: '流程总览（01–07 阶段）',
       className: 'flow-overview-card',
       badges: [badge('按阶段推进', 'brand')],
-      note: '按 01–07 顺序推进：环境、清单、暂存、路径映射、激活准备与备份、受控激活执行器（写入与所有权翻转）已接入；07 启动目标 DSH 与验证尚未接入，仍需在目标交互式桌面完成。顶部双端时序显示每个阶段由源端、目标端还是双端执行。',
+      note: '按 01–07 顺序推进：环境、清单、暂存、路径映射、激活前准备与备份、受控激活执行器（写入与所有权翻转）已接入；07 启动目标 DSH 与验证尚未接入，仍需在目标交互式桌面完成。顶部双端时序按源端职责与目标端职责分列；本页是源端界面，目标端写入步骤需在对端界面完成或由本机激活器编排后执行。',
     },
     renderFlowOverview(),
   )

@@ -52,7 +52,7 @@
 | 同步 | `src/link-crypto.js`、`src/link-client.js`、`src/staging-engine.js`、`src/staging-sync.js`、`src/profile-sync.js` | 密钥/加密信封、源端链路客户端、目标暂存状态机、暂存/Profile 同步 |
 | 工作区文件 | `src/workspace-files.js`、`src/workspace-files-sync.js`、`src/workspace-registry.js` | 完整镜像盘点、内容寻址对象同步、`workspace.json` 重写 |
 | 会话对齐 | `src/session-alignment.js`、`src/session-alignment-preview.js`、`src/session-projections.js` | 路径/分组规划与改写、目标预览任务、标题投影缓存回填 |
-| 目标写入 | `src/activation-backup.js`、`src/activation-apply.js`、`src/workspace-files-apply.js`、`src/profile-install.js` | 激活前备份、会话/附件/workspace 应用、工作区文件落盘、Profile 安装 |
+| 目标写入 | `src/activation-backup.js`、`src/activation-apply.js`、`src/workspace-files-apply.js`、`src/profile-install.js` | 激活前备份、会话/附件/workspace 写入、目标工作区文件写入、Profile 安装 |
 | 角色与流程 | `src/role-state.js`、`src/role-startup.js`、`src/role-flip.js`、`src/role-failback.js`、`src/flow-stage.js` | 角色状态与校验、启动保护、写栅栏/声明/回切、统一流程阶段 |
 | 激活编排 | `src/activation-preflight.js`、`src/activation-confirmation.js`、`src/activation-run.js`、`src/source-idle.js`、`src/source-process-control.js` | 只读预检、限时确认、受控执行器、源端写入安静检查和停源 |
 | 运行记录 | `src/activity-log.js`、`src/app-info.js` | 脱敏活动日志、应用元信息 |
@@ -94,10 +94,10 @@
 ├─ workspace-files-staging/        # 内容寻址的工作区文件对象与清单状态
 ├─ activation-preview/             # 会话改写只读预览
 ├─ activation-backups/             # 活动 Profile、DSH 数据与工作区覆盖项的备份
-├─ activation-apply/               # 目标 DSH 数据应用的 prepared/old 目录
+├─ activation-apply/               # 目标 DSH 数据写入的 prepared/old 目录
 ├─ activation-backup.json          # 最近一次激活前备份摘要
 ├─ workspace-files-apply-run.json  # 最近一次工作区文件应用记录
-├─ activation-apply-run.json       # 最近一次目标 DSH 数据应用记录
+├─ activation-apply-run.json       # 最近一次目标 DSH 数据写入记录
 ├─ role-failback/                  # 回切时归档的旧备份/apply 记录
 └─ logs/activity.jsonl
 ```
@@ -183,7 +183,7 @@
 1. 只有源端 `active/source` 才能从源端界面发起写目标暂存的同步；源端本地 `fenced` 后拒绝手动同步。
 2. 目标暂存写入仅在 owner=source、两端代次一致、目标 `standby`、源端处于 `active` 或 `fenced` 时接受。角色缺失、冲突或代次不一致都拒绝。
 3. 激活确认必须由源端 `active` 生成且未过期，并绑定同一 activationId、角色代次与源端准备指纹。
-4. 目标端应用工作区文件、应用 DSH 数据和 Profile 安装都要求目标 DSH 进程数为 0；需要激活前备份的步骤还要求备份记录存在。
+4. 目标端写入工作区文件、写入目标 DSH 数据和 Profile 安装都要求目标 DSH 进程数为 0；需要激活前备份的步骤还要求备份记录存在。目标端路径映射中已勾选排除的工作区不参与工作区文件写入；写入计划会列出这些工作区，而不是把它们当作缺少目标路径的阻断项。
 5. 所有权翻转要求：源端 `fenced/owner=source`；目标端 `standby/owner=source`；两端 activationId 与代次一致；目标端有有效备份、两份 apply 记录且目标 DSH 进程数为 0。声明失败时源端恢复 `fenced/owner=source`，目标端保持待命。
 6. 成功的角色对为：源端 `fenced/owner=target`、目标端 `active/owner=target`，两端同代次、同 activationId。
 7. 回切要求：源端 `fenced/owner=target`、目标端 `active/owner=target`、两端 activationId 与代次一致、目标 DSH 进程数为 0。
@@ -249,8 +249,8 @@
 3. 若启用自动停源：等待源端写入安静并停止源端 DSH；未启用时要求用户已停止；
 4. 确认源端 DSH 进程数为 0；
 5. 源端进入 `fenced/owner=source`（写栅栏）；
-6. 目标端应用工作区文件：新增/覆盖、覆盖前备份、逐文件校验、失败回滚已应用项；
-7. 目标端应用 DSH 数据：构建 `activation-apply/<run>/prepared`，校验全部会话、附件与重写后的 `workspace.json`，再把旧数据和缓存移到 `old/` 并切换到目标活动 DSH；失败尝试恢复旧数据；
+6. 目标端写入工作区文件：新增/覆盖、覆盖前备份、逐文件校验、失败回滚已写入项；已排除的工作区不参与；
+7. 目标端写入目标 DSH 数据：构建 `activation-apply/<run>/prepared`，校验全部会话、附件与重写后的 `workspace.json`，再把旧数据和缓存移到 `old/` 并切换到目标活动 DSH；失败尝试恢复旧数据；
 8. `ownership`：源端先写 `fenced/owner=target/代次+1`，再调用目标端声明 `active/owner=target/代次+1`；目标声明失败时源端恢复 `fenced/owner=source`。
 
 界面执行器不会停源；独立 CLI 只有在独立终端显式 `--stop-source` 时才会停源。停源前先检查执行器是否位于 DSH 进程树内，无法确认独立则拒绝。`--drain-ms 0` 可显式跳过写入安静窗口；默认窗口 5 秒，超时默认 60 秒。写入安静检查只观察源端 `sessions/attachments/storages` 元数据，是启发式保护，不替代确认没有 Agent 或定时任务在写入。
@@ -260,7 +260,7 @@
 - **仅写入（`writeOnly:true` / `--write-only`）**：执行到步骤 7 后停止，跳过步骤 8；源端保持 `fenced/owner=source`，目标端保持 `standby`，运行记录 `mode=write-only`、`ownershipFlipped=false`。确认仍有效时可再执行“单步：完成所有权翻转”。
 - **单步：进入写栅栏**只改本机源端角色为 `fenced/owner=source`；不向目标端写入，不翻转所有权。
 - **单步：完成所有权翻转**要求已有确认和源端 fenced，执行上述第 8 步；不重复写目标工作区/DSH 数据。
-- 目标端界面的“应用工作区文件”和“应用目标 DSH 数据”按钮只做各自写入，不会自动让源端写栅栏，也不会翻转所有权；手动使用时必须自行保证源端已停止写入。正常流程推荐由源端“仅写入目标数据（不翻转所有权）”统一两步写入。
+- 目标端界面的“写入目标工作区文件”和“写入目标 DSH 数据”按钮只做各自写入，不会自动让源端写栅栏，也不会翻转所有权；手动使用时必须自行保证源端已停止写入。正常流程推荐由源端“仅写入目标数据（不翻转所有权）”统一两步写入。界面文案以“源端发起/只读预检”和“目标端写入”区分执行方；接口错误与运行记录中的步骤名称也使用“写入”。
 
 完成后，源端保持隔离，目标端为活动写者。应用不会自动启动目标 DSH；用户需在目标桌面手动启动 DSH，并验证会话、标题与工作区。验证通过前，源端不应重新启动写入。
 

@@ -28,8 +28,8 @@ const STEP_DEFINITIONS = [
   { key: 'source-stop', label: '停止源端 DSH（可选）' },
   { key: 'source-probe', label: '确认源端 DSH 已停止' },
   { key: 'fence', label: '源端进入写栅栏' },
-  { key: 'workspace-files', label: '目标端应用工作区文件' },
-  { key: 'dsh-data', label: '目标端应用 DSH 数据' },
+  { key: 'workspace-files', label: '目标端写入工作区文件' },
+  { key: 'dsh-data', label: '目标端写入目标 DSH 数据' },
   { key: 'ownership', label: '完成所有权翻转（目标端 active）' },
 ]
 
@@ -205,10 +205,10 @@ export async function runSourceActivation({
     targetRole: null,
     error: null,
     note: writeOnly
-      ? '仅写入模式：按序执行目标端待命检查、源端 DSH 已停止检查、源端写栅栏、目标端工作区文件应用与目标 DSH 数据应用，然后停止；不会执行所有权翻转，不会启动目标 DSH。完成后源端保持 fenced/owner=source，目标端保持 standby。'
+    ? '仅写入模式：按序执行目标端待命检查、源端 DSH 已停止检查、源端写栅栏、目标端写入工作区文件与目标 DSH 数据，然后停止；不会执行所有权翻转，不会启动目标 DSH。完成后源端保持 fenced/owner=source，目标端保持 standby。'
       : (stopSource
-          ? '激活器按序执行目标端待命检查、源端写入安静检查（若启用）、源端停源（已显式启用）、源端写栅栏、目标端工作区文件应用、目标 DSH 数据应用与所有权翻转；不会启动目标 DSH。'
-          : '激活器按序执行目标端待命检查、源端 DSH 已停止检查、写栅栏、目标端工作区文件应用、目标 DSH 数据应用与所有权翻转；未启用自动停源，也不会启动目标 DSH。'),
+    ? '激活器按序执行目标端待命检查、源端写入安静检查（若启用）、源端停源（已显式启用）、源端写栅栏、目标端写入工作区文件、目标端写入目标 DSH 数据与所有权翻转；不会启动目标 DSH。'
+    : '激活器按序执行目标端待命检查、源端 DSH 已停止检查、写栅栏、目标端写入工作区文件、目标端写入目标 DSH 数据与所有权翻转；未启用自动停源，也不会启动目标 DSH。'),
   }
   let locked = false
   const stepByKey = key => run.steps.find(step => step.key === key)
