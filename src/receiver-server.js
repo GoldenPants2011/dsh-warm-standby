@@ -447,7 +447,11 @@ export function createReceiverServer({
     const state = await receiver.readState().catch(() => null)
     const workspaceState = await readWorkspaceFilesStagingState(stateDir).catch(() => null)
     const profileState = await readProfileStagingState(stateDir).catch(() => null)
-    const view = await mappingView(state).catch(() => null)
+    const snapshot = sender ? await snapshotForSender(sender) : null
+    const displayState = snapshot ? snapshot.usableStaging : state
+    const displayWorkspace = snapshot ? snapshot.usableWorkspace : workspaceState
+    const displayProfile = snapshot ? snapshot.usableProfile : profileState
+    const view = await mappingView(displayState).catch(() => null)
     const freshness = sender ? await refreshFreshness(sender) : null
     const guardStatus = guard?.getStatus ? guard.getStatus() : null
     const preview = await sessionPreview.getStatus({ stagingState: state, mappingView: view }).catch(() => null)
@@ -458,22 +462,22 @@ export function createReceiverServer({
       receivedAt: new Date().toISOString(),
       relationship: relationshipSummary(local),
       localIsActive: local.activeNodeId === local.nodeId,
-      staging: receiver.summary(state),
-      workspaceFiles: workspaceState
+      staging: receiver.summary(displayState),
+      workspaceFiles: displayWorkspace
         ? {
             exists: true,
-            updatedAt: workspaceState.updatedAt,
-            relationship: workspaceState.relationship ?? null,
-            summary: workspaceState.summary ?? null,
+            updatedAt: displayWorkspace.updatedAt,
+            relationship: displayWorkspace.relationship ?? null,
+            summary: displayWorkspace.summary ?? null,
           }
         : { exists: false, updatedAt: null, relationship: null, summary: null },
-      profile: profileState
+      profile: displayProfile
         ? {
             exists: true,
-            updatedAt: profileState.updatedAt,
-            relationship: profileState.relationship ?? null,
-            profile: profileState.profile ?? null,
-            bundleId: profileState.bundleId ?? null,
+            updatedAt: displayProfile.updatedAt,
+            relationship: displayProfile.relationship ?? null,
+            profile: displayProfile.profile ?? null,
+            bundleId: displayProfile.bundleId ?? null,
           }
         : { exists: false, updatedAt: null, relationship: null, profile: null, bundleId: null },
       mapping: view
