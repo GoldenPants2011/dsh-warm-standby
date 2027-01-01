@@ -177,6 +177,7 @@ test('legacy setup files are normalized to the symmetric schema with both direct
   assert.equal(targetConfig.nodeId, 'target')
   assert.equal(targetConfig.peerUrl, 'http://192.168.50.10:43170')
   assert.equal(targetConfig.role, 'target')
+  assert.equal(targetConfig.uiPort, 43160)
 })
 
 test('setup config rejects incomplete pairing results and malformed files', async t => {

@@ -134,6 +134,9 @@ function convertLegacySetup(value) {
     relationshipId: value.relationshipId ?? deriveRelationshipId(value.deviceId, peer?.deviceId),
     linkPort,
     listenHost: value.listenHost ?? DEFAULT_NODE_LISTEN_HOST,
+    // Both nodes serve the same console on the same loopback port after the
+    // symmetric rewrite. Legacy target setups used 43171 for their old UI.
+    uiPort: SOURCE_UI_PORT,
     uiHost: SOURCE_UI_HOST,
     peerUrl,
     peer: peer ? { ...peer, linkPort: peerLinkPort, nodeId: peer.nodeId ?? peer.role } : null,
