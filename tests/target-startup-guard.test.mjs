@@ -172,3 +172,41 @@ test('guard notices when the target DSH exits after a ready check', async () => 
   assert.equal(status.dshRunning, false)
   assert.ok(h.logs.some(entry => entry.event === 'target.dsh_stopped'))
 })
+
+test('guard explains disabled or paused auto-sync instead of a generic sync-incomplete blocker', async () => {
+  const disabled = guardHarness()
+  await disabled.guard.noteSourceStatus(heartbeatPayload({
+    activity: { drained: false, quietForMs: 0, dshFiles: 2, workspaceFiles: 3, workspaces: 1, ok: true },
+    autoSync: { enabled: false, state: 'disabled', reason: 'auto_sync_disabled', lastSyncAt: null },
+    sync: { synced: false, stagingUpdatedAt: null, workspaceFilesUpdatedAt: null, completedAt: null },
+  }))
+  let status = await disabled.guard.checkNow()
+  let codes = status.blockers.map(item => item.code)
+  assert.ok(codes.includes('source_auto_sync_disabled'))
+  assert.ok(!codes.includes('source_sync_incomplete'))
+  assert.match(status.blockers.find(item => item.code === 'source_not_drained').message, /未进行排空检测/)
+  assert.match(status.blockers.find(item => item.code === 'source_auto_sync_disabled').message, /源端自动同步已关闭/)
+
+  const paused = guardHarness()
+  await paused.guard.noteSourceStatus(heartbeatPayload({
+    autoSync: { enabled: true, state: 'paused', reason: 'source_not_active', lastSyncAt: null },
+    sync: { synced: false, stagingUpdatedAt: 's1', workspaceFilesUpdatedAt: 'w1', completedAt: null },
+  }))
+  status = await paused.guard.checkNow()
+  codes = status.blockers.map(item => item.code)
+  assert.ok(codes.includes('source_auto_sync_paused'))
+  assert.ok(!codes.includes('source_not_drained'))
+  assert.ok(!codes.includes('source_sync_incomplete'))
+  assert.match(status.blockers.find(item => item.code === 'source_auto_sync_paused').message, /不是活动写者/)
+
+  const targetOff = guardHarness()
+  await targetOff.guard.noteSourceStatus(heartbeatPayload({
+    activity: { drained: false, quietForMs: 0, dshFiles: 2, workspaceFiles: 3, workspaces: 1, ok: true },
+    autoSync: { enabled: true, state: 'paused', reason: 'target_auto_sync_disabled', lastSyncAt: null },
+    sync: { synced: false, stagingUpdatedAt: 's1', workspaceFilesUpdatedAt: 'w1', completedAt: null },
+  }))
+  status = await targetOff.guard.checkNow()
+  codes = status.blockers.map(item => item.code)
+  assert.ok(codes.includes('target_auto_sync_disabled'))
+  assert.match(status.blockers.find(item => item.code === 'source_not_drained').message, /目标端自动同步开关已关闭/)
+})

@@ -174,6 +174,33 @@ export function createTargetStartupGuard({
     const fresh = Boolean(record && ageMs !== null && ageMs <= staleMs)
     const drained = record?.activity?.drained === true
     const synced = record?.sync?.synced === true
+    const auto = record?.autoSync ?? null
+    let pauseExplanation = null
+    if (auto) {
+      if (auto.enabled !== true) {
+        pauseExplanation = {
+          code: 'source_auto_sync_disabled',
+          message: '源端自动同步已关闭',
+        }
+      } else if (auto.state === 'paused') {
+        if (auto.reason === 'target_auto_sync_disabled') {
+          pauseExplanation = {
+            code: 'target_auto_sync_disabled',
+            message: '目标端自动同步开关已关闭，源端自动同步暂停',
+          }
+        } else if (auto.reason === 'source_not_active') {
+          pauseExplanation = {
+            code: 'source_auto_sync_paused',
+            message: '源端自动同步已暂停：源端当前不是活动写者（写栅栏或所有权已翻转）',
+          }
+        } else {
+          pauseExplanation = {
+            code: 'source_auto_sync_paused',
+            message: `源端自动同步已暂停（${auto.reason ?? '原因未知'}）`,
+          }
+        }
+      }
+    }
     if (!record) {
       blockers.push({
         code: 'source_status_missing',
@@ -188,14 +215,28 @@ export function createTargetStartupGuard({
       if (!drained) {
         blockers.push({
           code: 'source_not_drained',
-          message: '源端 DSH 会话/附件/工作区数据尚未达到安静窗口，源端未排空。',
+          message: pauseExplanation
+            ? `${pauseExplanation.message}，未进行排空检测，无法确认源端已排空。`
+            : '源端 DSH 会话/附件/工作区数据尚未达到安静窗口，源端未排空。',
         })
       }
       if (!synced) {
-        blockers.push({
-          code: 'source_sync_incomplete',
-          message: '源端最近一轮自动同步尚未覆盖当前变化，目标暂存可能不是最新。',
-        })
+        if (pauseExplanation) {
+          blockers.push({
+            code: pauseExplanation.code,
+            message: `${pauseExplanation.message}，最新变化未由自动同步覆盖，目标暂存可能不是最新。`,
+          })
+        } else if (auto?.state === 'syncing') {
+          blockers.push({
+            code: 'source_sync_in_progress',
+            message: '源端自动同步正在进行中，完成前不能确认同步完成。',
+          })
+        } else {
+          blockers.push({
+            code: 'source_sync_incomplete',
+            message: '源端最近一轮自动同步尚未覆盖当前变化，目标暂存可能不是最新。',
+          })
+        }
       } else if (fresh && drained) {
         if (!stringOrNull(localStagingUpdatedAt) || record.sync.stagingUpdatedAt !== localStagingUpdatedAt) {
           blockers.push({
@@ -249,6 +290,7 @@ export function createTargetStartupGuard({
           ? {
               enabled: record.autoSync.enabled,
               state: record.autoSync.state,
+              reason: record.autoSync.reason ?? null,
               lastSyncAt: record.autoSync.lastSyncAt,
               lastError: record.autoSync.lastError,
             }

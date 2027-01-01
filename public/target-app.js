@@ -848,6 +848,14 @@ function renderAutoSyncCard(data) {
       h('div', { className: 'alert-body' }, h('strong', null, '更新自动同步开关失败'), h('p', null, state.autoSyncError)),
     ))
   }
+  if (autoSync.sourceEnabled === true && autoSync.enabled !== true) {
+    body.push(h(
+      'div',
+      { className: 'alert alert-warn', role: 'status' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h('div', { className: 'alert-body' }, h('strong', null, '等待目标端开启自动同步'), h('p', null, '源端已开启自动同步，但目标端开关关闭，自动推送被阻止。请点击下方“开启目标端自动同步”按钮恢复自动推送。')),
+    ))
+  }
   body.push(
     h(
       'div',
@@ -862,7 +870,7 @@ function renderAutoSyncCard(data) {
       h(
         'button',
         {
-          className: 'btn',
+          className: autoSync.enabled ? 'btn' : 'btn btn-primary',
           type: 'button',
           onClick: toggleTargetAutoSync,
           disabled: state.togglingAutoSync || !data.autoSync,
@@ -1789,9 +1797,9 @@ function renderFlowChain(currentIndex) {
       'div',
       { className: 'flow-chain-head' },
       h('span', { className: 'flow-chain-label' }, '双端时序'),
-      h('span', { className: 'flow-chain-current' }, `当前：${currentStage.number} ${currentStage.title}`),
+      h('span', { className: 'flow-chain-current', title: '顶部阶段表示已达到的最高里程碑（来自目标端持久记录与两端角色），不会因单次暂存同步回退；最近一次操作见各栏目结果与顶部进度。' }, `当前：${currentStage.number} ${currentStage.title}`),
       h('span', { className: 'flow-owner' }, ownerLabel),
-      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应；源端槽位是源端职责，目标端槽位是目标端职责。'),
+      h('span', { className: 'flow-chain-hint' }, '阶段编号与下方栏目对应；阶段是已达到的最高里程碑，不因单次同步回退；最近操作见栏目结果与顶部进度。'),
     ),
     ...lanes,
   )

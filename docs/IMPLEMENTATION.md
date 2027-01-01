@@ -2,7 +2,7 @@
 
 > 本文是暖备应用的功能、协议与实现细节参考。首次使用请先阅读 [README](../README.md)，部署与操作步骤见 [运维指南](OPERATIONS.md)，模块划分见 [架构说明](ARCHITECTURE.md)。
 
-本应用独立于 DSH 插件。当前版本为 **0.2.5 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、默认关闭的两端开关空闲自动同步，以及只告警不拦截的目标 DSH 启动安全闸门。应用不会自动启动目标 DSH。
+本应用独立于 DSH 插件。当前版本为 **0.2.6 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、默认关闭的两端开关空闲自动同步，以及只告警不拦截的目标 DSH 启动安全闸门。应用不会自动启动目标 DSH。
 
 ## 当前已实现
 
@@ -20,6 +20,8 @@
   - 配置持久化在各自状态目录的 `auto-sync.json`（`dsh-warm-standby/auto-sync@1`，默认 `{enabled:false,pollMs:3000,quietMs:10000}`）；源端接口 `GET/POST /api/auto-sync` 与 `POST /api/auto-sync/run`（手动忽略安静窗口执行一次，仍要求源端为活动写者且无其他操作），目标端接口 `GET/POST /api/target/auto-sync`。源端界面“自动同步（空闲时增量推送）”卡片提供开关、间隔、安静窗口、立即同步一次、状态/结果与目标闸门提示；目标端界面提供“自动同步两端开关（目标端）”卡片。自动同步循环只在真实源端入口 `src/main.js` 启动（库调用默认不启动），避免测试/嵌入程序产生后台活动。
   - 状态心跳：源端每个轮询周期通过加密链路 `source-status`（`LinkClient.reportSourceStatus`）向目标发送 `activity`（是否 drained、安静时长、文件数）、`autoSync`（源端开关与状态）、`sync`（是否已同步、staging/workspace files 的目标 `updatedAt`、完成时间）与 `sourceRole`。目标端 `createTargetStartupGuard` 记录心跳（持久化到 `source-auto-sync-status.json`），响应中返回自身 `autoSyncEnabled` 与闸门状态；源端据此暂停/恢复并显示目标 DSH 状态。心跳失败不会改变同步结果，但会清空目标开关/闸门信息并把 `synced` 显示为未确认。
   - `src/target-startup-guard.js` 在目标接收端每约 3 秒调用 `probeTargetSystem` 探测 `DeepSeek Harness` 进程数。未运行时持续给出启动前检查（源端心跳新鲜、已排空、同步完成且本地 staging 与 workspace-files 暂存的 `updatedAt` 与源端报告一致）；检测到 DSH 运行后，连续执行两次完整确认（间隔默认 800 毫秒，第二次重新探测进程与重新读取源端心跳/暂存状态），两次均通过才标记 `dsh_running_ready`。缺心跳/过期、未排空、同步未完成、暂存不一致或探测失败都会列为阻断原因；第二次确认期间 DSH 退出时转为停止状态。结论分 `dsh_stopped`/`dsh_running_ready`/`dsh_running_unsafe`/`unknown`，只高亮告警并写活动日志（`target.dsh_started`、`target.dsh_stopped`、`target.startup_guard`），**不会结束 DSH 进程**。源端角色未进入写栅栏、目标端角色不是活动写者只作为注意事项提示，不作为阻断条件。目标端界面“目标 DSH 启动安全闸门”卡片展示进程数、检测时间、心跳、排空/同步/暂存匹配、双重确认记录、阻断与注意事项；目标端 `/api/target/status` 返回 `startupGuard` 与 `autoSync`。
+  - 启动闸门的阻断原因会区分实际原因：源端自动同步关闭（`source_auto_sync_disabled`）、源端因非活动写者而暂停（`source_auto_sync_paused`）、目标端开关关闭（`target_auto_sync_disabled`）、正在同步（`source_sync_in_progress`）或真实未覆盖（`source_sync_incomplete`）；自动同步关闭/暂停时排空说明改为“未进行排空检测”，不再笼统报告同步未完成。目标端自动同步关闭时“开启目标端自动同步”按钮以主按钮高亮，源端已开启而目标端关闭时显示等待目标端开启的提示。
+  - 流程链（顶部 01–07 阶段）由 `computeFlowStageIndex` 根据目标端持久记录（apply-run、备份、暂存）与两端角色计算，表示**已达到的最高里程碑**，不是最近一次操作。例如完成过仅写入后，即使再手动单次同步暂存，源端仍为写栅栏、目标端仍保留 apply 记录，流程仍显示阶段 06；最近一次同步结果显示在栏目结果与顶部“操作进度”中。界面流程链的说明与悬停提示已明确这一点。
   - `source-activity`/安静窗口是启发式：不写盘的等待中 Agent/后台任务无法被正面识别；Profile 插件与配置不参与自动指纹。启动闸门不能拦截目标 DSH 启动，仍需操作者先停止源端 DSH 并完成正式所有权翻转。
 - 单桌面入口与局域网配对向导：
   - `src/launcher.js` 是单桌面入口：状态目录存在有效 `setup.json` 时直接启动本机角色并打开界面（界面已有实例则只打开现有界面）；没有 `setup.json` 且没有 `role-state.json` 时以 `mode=new` 启动全新终端配对；有 `role-state.json` 但没有 `setup.json` 且未加 `--pair-existing` 时拒绝并提示。`--pair-existing` 以 `mode=re-pair` 显式进入历史终端重新配对，本机应用仍在运行时拒绝；`--no-open` 供诊断/自动化；`--state-dir` 指定状态目录。`src/cli.js setup` 映射到该入口。

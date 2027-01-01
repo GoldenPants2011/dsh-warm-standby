@@ -97,6 +97,8 @@ test('target UI status is loopback-only, read-only and exposes only a safe stagi
   assert.match(targetScript, /api\/target\/auto-sync/)
   assert.match(targetScript, /自动同步两端开关（目标端）/)
   assert.match(targetScript, /不会结束 DSH 进程/)
+  assert.match(targetScript, /等待目标端开启自动同步/)
+  assert.match(targetScript, /阶段是已达到的最高里程碑，不因单次同步回退/)
   const progress = await (await fetch(`${baseUrl}/api/target/progress`)).json()
   assert.equal(progress.ok, true)
   assert.ok(Array.isArray(progress.operations))
