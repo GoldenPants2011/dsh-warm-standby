@@ -68,10 +68,20 @@ async function stopChild(child) {
 test('one-click launcher help documents the first-run and normal-start behavior', async () => {
   const help = await runLauncher(['--help'])
   assert.equal(help.code, 0)
-  assert.match(help.output, /首次在该状态目录启动时/)
+  assert.match(help.output, /默认隐藏配对向导/)
   assert.match(help.output, /--state-dir/)
+  assert.match(help.output, /--pair\b/)
   assert.match(help.output, /--pair-existing/)
   assert.match(help.output, /install-desktop-entry\.ps1/)
+})
+
+test('launcher keeps the pairing and pre-pair configuration UI hidden unless --pair is explicit', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-launcher-pair-hidden-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const result = await runLauncher(['--state-dir', root, '--no-open'])
+  assert.equal(result.code, 1)
+  assert.match(result.output, /配对向导、配对前目录配置与缓存清理界面当前暂时隐藏/)
+  assert.match(result.output, /--pair/)
 })
 
 test('launcher refuses to replace an existing manual role state without a setup config', async t => {

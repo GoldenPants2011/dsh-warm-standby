@@ -1,6 +1,6 @@
 {
   "name": "dsh-warm-standby",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "独立于 DSH 插件的双节点暖备应用：对称主备、加密增量同步、单一活动控制面板与计划内切换。",
   "license": "MIT",

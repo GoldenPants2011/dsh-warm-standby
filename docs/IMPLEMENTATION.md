@@ -1,6 +1,6 @@
 # 实现细节
 
-当前版本 **0.3.1 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
+当前版本 **0.3.2 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 运行时入口
 
@@ -30,19 +30,20 @@
 ## 控制台 API（`console-server.js`）
 
 - `GET /api/health`、`/api/status`、`/api/progress`、`/api/logs`、`/api/environment`、`/api/manifest`。
+- `POST /api/sync/all`：一次手动同步 DSH + 工作区 + Profile 快照。
 - `GET/POST /api/auto-sync`、`POST /api/auto-sync/run`。
 - `POST /api/staging/sync`、`/api/profile/sync`、`/api/workspace-files/plan`、`/api/workspace-files/sync`。
 - `GET/PUT /api/standby/mapping`、`POST /api/standby/preview`、`/api/standby/backup`。
 - `POST /api/standby/refresh/workspace-files`、`/api/standby/refresh/dsh-data`。
 - `GET /api/standby/backups`、`POST /api/standby/backups/cleanup`。
-- `POST /api/handover/final-sync`、`/api/handover/promote`、`/api/handover/cancel`。
+- `POST /api/handover/orchestrate`：后台顺序执行最终同步、刷新待命端工作区/DSH（含 Profile）与提升，是精简控制台“提升待命节点为 active”调用的接口。`/api/handover/final-sync`、`/api/handover/promote`、`/api/handover/cancel` 与刷新/备份/预览接口仍保留用于维护/API 场景，但界面对应入口已隐藏。
 - `GET /api/storage`（只读列出本机目录；配对后修改根目录由接口拒绝）。
 
 所有控制接口先经 `requireLocalActive`：只有 `activeNodeId === nodeId` 的节点可执行；待命节点返回 `node_not_active`。`/api/status` 聚合本机关系、对端关系/快照/刷新/待命端 guard、本机 guard、自动同步、选择项、最终同步记录与阻塞项。`canControl` 仅在 active、无提升意图且双端关系校验通过时为 true。
 
 旧 `/api/baseline`、`/api/delta`、`/api/activation/*`、`/api/target/*` 端点已移除。控制台静态入口只提供新页面（`index.html` + `console.js`）。
 
-前端显示约定：自动同步是包含 DSH 与工作区的聚合任务，手动单类同步按钮明确标注“手动”，两者互斥；字节类进度按 KB/MB/GB 显示；刷新状态直接写出对应按钮名称（工作区文件/DSH 数据/Profile）；路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
+前端显示约定（0.3.2 精简面板）：只保留角色/匹配状态、DSH/工作区/Profile 同步状态、“立即同步”、操作进度、可折叠路径映射、“提升待命节点为 active”与可折叠活动日志。后台自动同步默认开启且无界面开关；手动同步与后台自动同步互斥；提升按钮由后台完成最终同步、刷新待命端与提升。字节类进度按 KB/MB/GB 显示；路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
 
 ## 加密接收代理（`receiver-server.js`）
 
@@ -73,7 +74,7 @@
 
 ## 自动同步（`auto-sync.js`）
 
-- 配置默认关闭；`GET/POST /api/auto-sync` 校验 `enabled`、`pollMs`(500–60000)、`quietMs`(1000–600000) 并持久化到 `auto-sync.json`。
+- 配置默认开启；`GET/POST /api/auto-sync` 校验 `enabled`、`pollMs`(500–60000)、`quietMs`(1000–600000) 并持久化到 `auto-sync.json`。精简控制台不再提供开关；首配或旧配置为关闭时需通过接口/配置文件开启。
 - 控制器只在 active 且无提升意图时允许同步；待命或提升意图会进入 `paused`（`node_not_active`、`handover_in_progress`）。
 - 通过 `sourceActivitySnapshot`（DSH 数据与工作区元数据签名）和 `dsh-session-activity` 判断安静；把变化部分（`staging`、`workspaceFiles`）交给 `performSync`。
 - 心跳携带关系摘要与同步/活动状态，发送到对端接收端的 `source-status`。
@@ -90,16 +91,16 @@
 - 配对邀请只能是 `terminalKind=new` 且不带历史角色状态；已有关系的状态目录拒绝首次配对与 `re-pair`。
 - 配对前通过 `/api/onboarding/paths` 保存本机目录（`paths.json` + `local-paths-configured.json`）；未保存时开始广播返回 `pairing_local_paths_required`。
 - 配对成功后两端各写 `relationship.json`（同一 `relationshipId`、`activeNodeId=source`、`epoch=1`），不再写角色状态种子。
-- `launcher.js` 启动已配对节点统一使用 `src/node-main.js`；`--pair-existing` 被拒绝并提示需要全新状态目录/解除旧关系。
+- `launcher.js` 启动已配对节点统一使用 `src/node-main.js`；配对向导、配对前目录配置与缓存清理界面默认隐藏，只有显式 `--pair` 且使用全新状态目录时才打开配对界面。`--pair-existing` 被拒绝并提示需要全新状态目录/解除旧关系。
 
 ## 测试与验证
 
 `node --test` 当前覆盖（共 150+ 个用例）：
 
 - 关系状态与提升：校验、双端一致性、提升意图、待命端刷新/Dsh 停止门禁、两阶段提升、旧 active 对账、旧状态迁移。
-- 控制台：页面/静态资源、关系状态 API、自动同步配置持久化、方法/未知路由、待命只读与 `node_not_active`。
+- 控制台：精简页面/静态资源、关系状态 API、自动同步配置持久化、方法/未知路由、待命只读与 `node_not_active`。
 - 加密链路：DSH 快照全量/增量、篡改拒绝、Profile 快照、工作区对象同步、待命端发送方/同代次门禁、旧 apply 记录不再锁同步。
-- 计划内切换端到端：活动快照同步 → 待命端映射 → 工作区/DSH 数据刷新 → 最终同步 → 提升 epoch+1 → 控制台跟随 → 反向同步。
+- 计划内切换端到端：`/api/sync/all` 全量同步 → 待命端映射 → 待命端刷新 → 最终同步 → `/api/handover/orchestrate` 后台最终同步/刷新/提升 epoch+1 → 控制台跟随 → 反向同步。
 - 自动同步端到端：安静窗口、DSH 回合/后台任务活动、增量推送、待命端 guard 只检测；启动器隔离端口双节点启动与关系状态。
 - 配对：邀请/验证码/确认/拒绝/取消/过期、无线密钥广播、本机目录前置校验、已有关系拒绝重新配对、对称 setup 与迁移。
 - 备份/清理、工作区盘点与路径映射、会话对齐与预览、附件/项目缓存/环境/清单等既有引擎。

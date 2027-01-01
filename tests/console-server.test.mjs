@@ -44,16 +44,18 @@ test('console serves the single-node shell, reports the relationship and drops l
   const script = await fetch(`${baseUrl}/console.js`)
   assert.equal(script.status, 200)
   const consoleScript = await script.text()
-  assert.match(consoleScript, /关系与节点状态/)
+  assert.match(consoleScript, /节点与匹配状态/)
   assert.match(consoleScript, /function fmtBytes/)
-  assert.match(consoleScript, /需刷新 → 点击「刷新待命端工作区文件」/)
-  assert.match(consoleScript, /需刷新 → 点击「刷新待命端 DSH 数据」/)
   assert.match(consoleScript, /展开\/收起待命端路径映射/)
   assert.match(consoleScript, /展开\/收起活动日志/)
   assert.match(consoleScript, /kv-highlight/)
   assert.match(consoleScript, /is-completed/)
-  assert.match(consoleScript, /自动同步是一个聚合任务/)
-  assert.match(consoleScript, /手动同步工作区快照/)
+  assert.match(consoleScript, /立即同步/)
+  assert.match(consoleScript, /提升待命节点为 active/)
+  assert.match(consoleScript, /\/api\/sync\/all/)
+  assert.match(consoleScript, /\/api\/handover\/orchestrate/)
+  assert.doesNotMatch(consoleScript, /创建待命端备份/)
+  assert.doesNotMatch(consoleScript, /生成会话改写预览/)
   assert.equal((await fetch(`${baseUrl}/app.js`)).status, 404)
 
   const health = await (await fetch(`${baseUrl}/api/health`)).json()
@@ -87,11 +89,11 @@ test('console serves the single-node shell, reports the relationship and drops l
   assert.equal(storage.status, 405)
 })
 
-test('auto-sync API defaults to disabled and persists validated settings for the active node', async t => {
+test('auto-sync API defaults to enabled and persists validated settings for the active node', async t => {
   const { baseUrl, stateDir } = await makeConsole(t)
   const initial = await (await fetch(`${baseUrl}/api/auto-sync`)).json()
-  assert.equal(initial.enabled, false)
-  assert.equal(initial.state, 'disabled')
+  assert.equal(initial.enabled, true)
+  assert.equal(initial.state, 'waiting')
 
   const saved = await fetch(`${baseUrl}/api/auto-sync`, {
     method: 'POST',

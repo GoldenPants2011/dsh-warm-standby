@@ -91,16 +91,16 @@ function controllerHarness({
   }
 }
 
-test('auto-sync config defaults to disabled and validates persisted values', async t => {
-  assert.equal(AUTO_SYNC_DEFAULTS.enabled, false)
-  assert.deepEqual(normalizeAutoSyncConfig({}), { enabled: false, pollMs: 3000, quietMs: 10000 })
+test('auto-sync config defaults to enabled and validates persisted values', async t => {
+  assert.equal(AUTO_SYNC_DEFAULTS.enabled, true)
+  assert.deepEqual(normalizeAutoSyncConfig({}), { enabled: true, pollMs: 3000, quietMs: 10000 })
   assert.throws(() => normalizeAutoSyncConfig({ enabled: 'yes' }), error => error instanceof AutoSyncError && error.code === 'auto_sync_config_invalid')
   assert.throws(() => normalizeAutoSyncConfig({ pollMs: 100 }), error => error.code === 'auto_sync_config_invalid')
   assert.throws(() => normalizeAutoSyncConfig({ quietMs: 10 }), error => error.code === 'auto_sync_config_invalid')
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-auto-config-'))
   t.after(() => rm(root, { recursive: true, force: true }))
-  assert.deepEqual(await readAutoSyncConfig(root), { enabled: false, pollMs: 3000, quietMs: 10000 })
+  assert.deepEqual(await readAutoSyncConfig(root), { enabled: true, pollMs: 3000, quietMs: 10000 })
   const saved = await writeAutoSyncConfig(root, { enabled: true, pollMs: 2000, quietMs: 5000 })
   assert.deepEqual(saved, { enabled: true, pollMs: 2000, quietMs: 5000 })
   assert.deepEqual(await readAutoSyncConfig(root), { enabled: true, pollMs: 2000, quietMs: 5000 })
@@ -108,7 +108,7 @@ test('auto-sync config defaults to disabled and validates persisted values', asy
   assert.equal(JSON.parse(file).schema, 'dsh-warm-standby/auto-sync@1')
 
   await writeFile(path.join(root, 'auto-sync.json'), JSON.stringify({ enabled: 'yes', pollMs: 1, quietMs: 2 }), 'utf8')
-  assert.deepEqual(await readAutoSyncConfig(root), { enabled: false, pollMs: 3000, quietMs: 10000 })
+  assert.deepEqual(await readAutoSyncConfig(root), { enabled: true, pollMs: 3000, quietMs: 10000 })
 })
 
 test('activity snapshot changes on workspace file changes and respects optional directories', async t => {

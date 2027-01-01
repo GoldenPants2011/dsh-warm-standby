@@ -9,7 +9,7 @@ export const AUTO_SYNC_SCHEMA = 'dsh-warm-standby/auto-sync@1'
 export const AUTO_SYNC_STATUS_SCHEMA = 'dsh-warm-standby/auto-sync-status@1'
 export const AUTO_SYNC_FILE = 'auto-sync.json'
 export const AUTO_SYNC_DEFAULTS = Object.freeze({
-  enabled: false,
+  enabled: true,
   pollMs: 3000,
   quietMs: 10000,
 })

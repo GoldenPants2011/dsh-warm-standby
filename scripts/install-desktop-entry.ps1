@@ -90,5 +90,5 @@ Write-Output "启动器：$launcher"
 if (-not [string]::IsNullOrWhiteSpace($StateDir)) {
   Write-Output "状态目录：$resolvedState"
 }
-Write-Output '首次双击快捷方式会打开局域网配对向导（先配置本机目录）；配对完成后会自动启动本机节点。'
-Write-Output '已配对节点直接双击快捷方式启动控制台；已有关系不能直接重新配对，请停止两端 DSH 后使用全新状态目录或解除旧关系。'
+Write-Output '已配对节点直接双击快捷方式启动控制台；配对向导与配对前目录配置界面默认隐藏。'
+Write-Output '如需手动配对，请显式使用 --pair 与全新的 --state-dir；已有关系不能直接覆盖，需先停止两端 DSH 并保留旧状态。'

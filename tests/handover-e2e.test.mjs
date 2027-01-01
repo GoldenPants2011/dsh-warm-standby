@@ -167,12 +167,7 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   const sourceUi = `http://127.0.0.1:${sourceUiPort}`
   const targetUi = `http://127.0.0.1:${targetUiPort}`
 
-  let result = await api(sourceUi, '/api/staging/sync', { method: 'POST' })
-  assert.equal(result.status, 200, result.text)
-  result = await api(sourceUi, '/api/workspace-files/sync', {
-    method: 'POST',
-    body: { selectedOptionals: [], excludedWorkspaceIds: [] },
-  })
+  let result = await api(sourceUi, '/api/sync/all', { method: 'POST' })
   assert.equal(result.status, 200, result.text)
 
   await sourceConsole.refreshPeerStatus()
@@ -203,16 +198,11 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   // Planned switch: stop DSH (simulated) -> final sync -> refresh standby -> promote.
   result = await api(sourceUi, '/api/handover/final-sync', { method: 'POST' })
   assert.equal(result.status, 200, result.text)
-  result = await api(sourceUi, '/api/standby/refresh/workspace-files', { method: 'POST' })
-  assert.equal(result.status, 200, result.text)
-  result = await api(sourceUi, '/api/standby/refresh/dsh-data', { method: 'POST' })
-  assert.equal(result.status, 200, result.text)
   await sourceConsole.refreshPeerStatus()
   sourceStatus = (await api(sourceUi, '/api/status')).payload
-  assert.equal(sourceStatus.peer.status.refresh.fresh, true)
   assert.equal(sourceStatus.finalSync.epoch, 1)
 
-  result = await api(sourceUi, '/api/handover/promote', { method: 'POST' })
+  result = await api(sourceUi, '/api/handover/orchestrate', { method: 'POST' })
   assert.equal(result.status, 200, result.text)
   assert.equal(result.payload.relationship.activeNodeId, 'target')
   assert.equal(result.payload.relationship.epoch, 2)

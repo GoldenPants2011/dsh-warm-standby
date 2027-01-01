@@ -25,12 +25,13 @@ const DEFAULT_HELP = [
   '',
   '选项：',
   '  --state-dir <目录>  使用指定的状态目录（默认 DSH_STANDBY_STATE_DIR 或本机应用数据目录）',
+  '  --pair              显式打开配对与配对前目录配置界面（需全新的状态目录；默认隐藏）',
   '  --pair-existing     已弃用：已有关系的终端不能直接重新配对',
   '  --no-open           不自动打开浏览器（诊断/自动化使用）',
   '  --help              显示本帮助',
   '',
-  '首次在该状态目录启动时，会打开局域网配对向导；配对完成后自动启动本机节点（控制台 + 接收代理）。',
   '已有配对配置时，直接启动本机节点并打开控制台；控制台跟随当前 active 节点，待命节点只读。',
+  '当前版本默认隐藏配对向导、配对前目录配置与缓存清理界面；如需手动配对，请显式使用 --pair 与全新的 --state-dir。',
   '需要重新配对时，请先解除旧关系并停止两端 DSH，再使用全新的状态目录完成首次配对。',
   '',
   '桌面快捷方式可使用脚本 scripts/install-desktop-entry.ps1 创建。',
@@ -48,6 +49,7 @@ function parseLauncherArgs(argv) {
     args: argv,
     options: {
       'state-dir': { type: 'string' },
+      pair: { type: 'boolean', default: false },
       'pair-existing': { type: 'boolean', default: false },
       'no-open': { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
@@ -288,6 +290,13 @@ async function main(argv = process.argv.slice(2)) {
     throw new Error(
       `状态目录 ${stateDir} 中只有旧的角色状态，没有新的配对配置（${setupFilePath(stateDir)}）。`
       + ' 请保留现场并核对/迁移旧关系；如需首次配对，请指定一个全新的 --state-dir。',
+    )
+  }
+
+  if (values.pair !== true) {
+    throw new Error(
+      '配对向导、配对前目录配置与缓存清理界面当前暂时隐藏。当前只启动已配对节点；'
+      + '如需手动配对，请显式使用 --pair 并指定一个全新的 --state-dir。',
     )
   }
 

@@ -519,12 +519,12 @@ export function createNodeConsole({
     return client.reportNodeStatus(payload)
   }
 
-  async function runFinalSync({ local, operation = null }) {
+  async function runFinalSync({ local, operation = null, labelPrefix = '最终同步' }) {
     const { manifest, result: stagingResult } = await performStagingSync({
       local,
       onProgress: patch => operation?.update({
         phase: 'staging',
-        message: `最终同步 DSH 快照：${patch?.message ?? '上传差异'}`,
+        message: `${labelPrefix} DSH 快照：${patch?.message ?? '上传差异'}`,
         ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
         ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
         ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
@@ -535,7 +535,7 @@ export function createNodeConsole({
       manifest,
       onProgress: patch => operation?.update({
         phase: 'workspace-files',
-        message: `最终同步工作区快照：${patch?.message ?? '上传对象'}`,
+        message: `${labelPrefix}工作区快照：${patch?.message ?? '上传对象'}`,
         ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
         ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
         ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
@@ -568,6 +568,130 @@ export function createNodeConsole({
       profile: profileResult
         ? { files: profileResult.files ?? 0, bytes: profileResult.bytes ?? 0, bundles: profileResult.staged?.profile?.bundles?.length ?? 0 }
         : null,
+    }
+  }
+
+  async function finalSyncWithRecord(local, operation) {
+    const before = await collectAutoSyncSnapshot()
+    const result = await runFinalSync({ local, operation })
+    const after = await collectAutoSyncSnapshot()
+    if (before.signature !== after.signature) {
+      throw Object.assign(
+        new Error('活动节点数据在最终同步期间仍在变化；请确认所有写入已停止后重新执行最终同步。'),
+        { code: 'final_sync_unstable', statusCode: 409 },
+      )
+    }
+    const record = {
+      schema: FINAL_SYNC_SCHEMA,
+      nodeId,
+      activeNodeId: local.activeNodeId,
+      epoch: local.epoch,
+      signature: after.signature,
+      completedAt: new Date().toISOString(),
+    }
+    await writeFinalSyncRecord(effectiveStateDir, record)
+    return { result, record }
+  }
+
+  async function validateFinalSyncReady(local) {
+    const finalSync = await readFinalSyncRecord(effectiveStateDir)
+    if (!finalSync
+      || finalSync.nodeId !== nodeId
+      || finalSync.activeNodeId !== local.activeNodeId
+      || finalSync.epoch !== local.epoch) {
+      throw Object.assign(
+        new Error('还没有与当前活动节点/代次匹配的最终同步；请先停止本机 DSH，再发起提升。'),
+        { code: 'final_sync_required', statusCode: 409 },
+      )
+    }
+    const currentSnapshot = await collectAutoSyncSnapshot()
+    if (currentSnapshot.signature !== finalSync.signature) {
+      throw Object.assign(
+        new Error('活动节点数据在最终同步后发生了变化；请重新停止写入并再次发起提升。'),
+        { code: 'final_sync_stale', statusCode: 409 },
+      )
+    }
+    return finalSync
+  }
+
+  async function performPromotion(finalSync, operation = null) {
+    handoverInFlight = true
+    let intent = null
+    try {
+      operation?.update({ phase: 'promote', message: '发送计划内提升并等待待命节点确认' })
+      intent = createPromotionIntent(await relationshipStore.ensure())
+      await relationshipStore.write(intent)
+      const client = await createPeerClient({ timeoutMs: 30000 })
+      let peerResponse
+      try {
+        peerResponse = await client.promotionCommit({
+          relationship: relationshipSummary(intent),
+          promotion: intent.handover,
+        })
+      } catch (error) {
+        await refreshPeerStatus()
+        const peerAfter = peerCache.status?.relationship ?? null
+        if (peerAfter && peerAfter.activeNodeId === nodeId && peerAfter.epoch === intent.handover.toEpoch) {
+          const recovered = planRelationshipReconciliation(intent, peerAfter)
+          if (recovered.adopted) {
+            await relationshipStore.write(recovered.state)
+            await refreshPeerStatus()
+            return { relationship: relationshipSummary(recovered.state), finalSync, recovered: true }
+          }
+        }
+        await relationshipStore.write({ ...intent, handover: null })
+        throw error
+      }
+      const peerRelationship = peerResponse.relationship ?? null
+      let completed
+      try {
+        completed = completePromotionOnSender(intent, peerRelationship)
+      } catch (error) {
+        const recovered = peerRelationship ? planRelationshipReconciliation(intent, peerRelationship) : null
+        if (recovered?.adopted) {
+          completed = recovered.state
+        } else {
+          throw error
+        }
+      }
+      await relationshipStore.write(completed)
+      await activityLog.action('handover.promote', `完成计划内提升，活动节点为 ${completed.activeNodeId}`, {
+        activeNodeId: completed.activeNodeId,
+        epoch: completed.epoch,
+        finalSync,
+      })
+      await refreshPeerStatus()
+      return { relationship: relationshipSummary(completed), finalSync, recovered: false }
+    } finally {
+      handoverInFlight = false
+    }
+  }
+
+  async function refreshStandbyForPromotion(sender, kind) {
+    const client = await createPeerClient()
+    return client.standbyRefresh({ kind, relationship: relationshipSummary(sender) })
+  }
+
+  async function orchestratePromotion(local, operation) {
+    await refreshPeerStatus()
+    if (!peerCache.status) {
+      throw Object.assign(new Error('对端当前离线或关系不可用，不能刷新待命端或提升。'), { code: 'promotion_peer_offline', statusCode: 409 })
+    }
+    operation.update({ phase: 'final-sync', message: '后台最终同步活动节点快照', completed: 1, total: 5, unit: 'steps' })
+    const { result: finalResult } = await finalSyncWithRecord(local, operation)
+    operation.update({ phase: 'refresh-workspace', message: '后台刷新待命端工作区文件', completed: 2, total: 5, unit: 'steps' })
+    const workspaceRefresh = await refreshStandbyForPromotion(local, 'workspace-files')
+    operation.update({ phase: 'refresh-dsh', message: '后台刷新待命端 DSH 数据（含 Profile）', completed: 3, total: 5, unit: 'steps' })
+    const dshRefresh = await refreshStandbyForPromotion(local, 'dsh-data')
+    const finalSync = await validateFinalSyncReady(local)
+    operation.update({ phase: 'promote', message: '提升待命节点为 active', completed: 4, total: 5, unit: 'steps' })
+    const outcome = await performPromotion(finalSync, operation)
+    return {
+      ...outcome,
+      finalSyncResult: finalResult,
+      workspaceRefresh: workspaceRefresh.result ?? null,
+      dshRefresh: dshRefresh.result ?? null,
+      completedSteps: 5,
     }
   }
 
@@ -869,6 +993,44 @@ export function createNodeConsole({
         }
         return
       }
+      if (pathname === '/api/sync/all') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        if (autoSyncController.isSyncing()) {
+          throw Object.assign(new Error('自动同步正在推送增量，请稍后再试。'), { code: 'auto_sync_in_progress', statusCode: 409 })
+        }
+        if (isOperationInFlight()) {
+          throw Object.assign(new Error('其他同步或提升操作正在进行，请稍后再试。'), { code: 'sync_operation_busy', statusCode: 409 })
+        }
+        const operation = operations.start('sync-all', {
+          label: '手动同步全部快照（DSH + 工作区 + Profile）',
+          message: '准备活动节点清单',
+          unit: 'steps',
+          total: 3,
+        })
+        finalSyncInFlight = runFinalSync({ local, operation, labelPrefix: '同步' })
+        try {
+          const result = await finalSyncInFlight
+          operation.complete({ message: 'DSH、工作区与 Profile 快照已同步到待命端', result })
+          await activityLog.action('sync.all', '手动同步全部快照到待命端', {
+            sessions: result.staging?.sessions ?? null,
+            workspaceFiles: result.workspaceFiles?.files ?? null,
+            profileFiles: result.profile?.files ?? null,
+          })
+          await refreshPeerStatus()
+          sendJson(response, 200, { ok: true, result })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        } finally {
+          finalSyncInFlight = null
+        }
+        return
+      }
       if (pathname === '/api/standby/mapping') {
         await requireLocalActive({ noHandover: true })
         const client = await createPeerClient()
@@ -981,32 +1143,13 @@ export function createNodeConsole({
         await requireDshStoppedLocal()
         if (finalSyncInFlight) throw Object.assign(new Error('最终同步正在进行。'), { code: 'final_sync_busy', statusCode: 409 })
         const operation = operations.start('final-sync', { label: '切换前最终同步', message: '活动节点 DSH 已停止，同步最后变化', unit: 'steps', total: 5 })
-        finalSyncInFlight = (async () => {
-          const before = await collectAutoSyncSnapshot()
-          const result = await runFinalSync({ local, operation })
-          const after = await collectAutoSyncSnapshot()
-          if (before.signature !== after.signature) {
-            throw Object.assign(
-              new Error('活动节点数据在最终同步期间仍在变化；请确认所有写入已停止后重新执行最终同步。'),
-              { code: 'final_sync_unstable', statusCode: 409 },
-            )
-          }
-          await writeFinalSyncRecord(effectiveStateDir, {
-            schema: FINAL_SYNC_SCHEMA,
-            nodeId,
-            activeNodeId: local.activeNodeId,
-            epoch: local.epoch,
-            signature: after.signature,
-            completedAt: new Date().toISOString(),
-          })
-          return { result, startedAt: new Date().toISOString() }
-        })()
+        finalSyncInFlight = finalSyncWithRecord(local, operation)
         try {
-          const result = await finalSyncInFlight
-          operation.complete({ message: '最终同步完成，可以刷新并提升待命端', result })
-          await activityLog.action('handover.final_sync', '完成切换前最终同步', result)
+          const outcome = await finalSyncInFlight
+          operation.complete({ message: '最终同步完成', result: outcome.result })
+          await activityLog.action('handover.final_sync', '完成切换前最终同步', outcome.result)
           await refreshPeerStatus()
-          sendJson(response, 200, { ok: true, result })
+          sendJson(response, 200, { ok: true, result: outcome.result })
         } catch (error) {
           operation.fail(error)
           throw error
@@ -1023,82 +1166,76 @@ export function createNodeConsole({
         }
         const local = await requireLocalActive({ noHandover: true })
         await requireDshStoppedLocal()
-        const finalSync = await readFinalSyncRecord(effectiveStateDir)
-        if (!finalSync
-          || finalSync.nodeId !== nodeId
-          || finalSync.activeNodeId !== local.activeNodeId
-          || finalSync.epoch !== local.epoch) {
-          throw Object.assign(
-            new Error('还没有与当前活动节点/代次匹配的最终同步；请先停止本机 DSH，执行最终同步，再刷新待命端并提升。'),
-            { code: 'final_sync_required', statusCode: 409 },
-          )
-        }
-        const currentSnapshot = await collectAutoSyncSnapshot()
-        if (currentSnapshot.signature !== finalSync.signature) {
-          throw Object.assign(
-            new Error('活动节点数据在最终同步后发生了变化；请重新执行最终同步、刷新待命端，然后再提升。'),
-            { code: 'final_sync_stale', statusCode: 409 },
-          )
-        }
-        const handoverOperation = operations.start('handover-promote', { label: '提升待命节点', message: '最终同步、发送提升意图并切换活动节点', unit: 'steps', total: 3 })
-        handoverInFlight = true
-        let intent = null
+        if (finalSyncInFlight) throw Object.assign(new Error('其他同步或提升操作正在进行。'), { code: 'handover_busy', statusCode: 409 })
+        const finalSync = await validateFinalSyncReady(local)
+        const handoverOperation = operations.start('handover-promote', { label: '提升待命节点', message: '发送提升意图并切换活动节点', unit: 'steps', total: 3 })
         try {
-          handoverOperation.update({ message: '发送计划内提升并等待待命节点确认', completed: 2, total: 3, unit: 'steps' })
-          intent = createPromotionIntent(await relationshipStore.ensure())
-          await relationshipStore.write(intent)
-          const client = await createPeerClient({ timeoutMs: 30000 })
-          let peerResponse
-          try {
-            peerResponse = await client.promotionCommit({
-              relationship: relationshipSummary(intent),
-              promotion: intent.handover,
-            })
-          } catch (error) {
-            await refreshPeerStatus()
-            const peerAfter = peerCache.status?.relationship ?? null
-            if (peerAfter && peerAfter.activeNodeId === nodeId && peerAfter.epoch === intent.handover.toEpoch) {
-              const recovered = planRelationshipReconciliation(intent, peerAfter)
-              if (recovered.adopted) {
-                await relationshipStore.write(recovered.state)
-                await refreshPeerStatus()
-                handoverOperation.complete({ message: '提升已完成（通过状态对账恢复）' })
-                sendJson(response, 200, { ok: true, relationship: relationshipSummary(recovered.state), finalSync })
-                return
-              }
-            }
-            await relationshipStore.write({ ...intent, handover: null })
-            throw error
-          }
-          const peerRelationship = peerResponse.relationship ?? null
-          let completed
-          try {
-            completed = completePromotionOnSender(intent, peerRelationship)
-          } catch (error) {
-            const recovered = peerRelationship ? planRelationshipReconciliation(intent, peerRelationship) : null
-            if (recovered?.adopted) {
-              completed = recovered.state
-            } else {
-              throw error
-            }
-          }
-          await relationshipStore.write(completed)
+          const outcome = await performPromotion(finalSync, handoverOperation)
           handoverOperation.complete({
-            message: `已提升为节点 ${completed.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${completed.epoch}）；请手动启动新活动节点 DSH`,
-            result: { activeNodeId: completed.activeNodeId, epoch: completed.epoch },
+            message: outcome.recovered
+              ? '提升已完成（通过状态对账恢复）'
+              : `已提升为节点 ${outcome.relationship.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${outcome.relationship.epoch}）；请手动启动新活动节点 DSH`,
+            result: { activeNodeId: outcome.relationship.activeNodeId, epoch: outcome.relationship.epoch },
           })
-          await activityLog.action('handover.promote', `完成计划内提升，活动节点为 ${completed.activeNodeId}`, {
-            activeNodeId: completed.activeNodeId,
-            epoch: completed.epoch,
-            finalSync,
-          })
-          await refreshPeerStatus()
-          sendJson(response, 200, { ok: true, relationship: relationshipSummary(completed), finalSync })
+          sendJson(response, 200, { ok: true, relationship: outcome.relationship, finalSync })
         } catch (error) {
           handoverOperation.fail(error)
           throw error
+        }
+        return
+      }
+      if (pathname === '/api/handover/orchestrate') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        await requireDshStoppedLocal()
+        if (finalSyncInFlight) throw Object.assign(new Error('最终同步或提升正在进行。'), { code: 'handover_busy', statusCode: 409 })
+        const operation = operations.start('handover-orchestrate', {
+          label: '提升待命节点为 active（后台最终同步 + 刷新待命端 + 提升）',
+          message: '检查对端并准备最终同步',
+          unit: 'steps',
+          total: 5,
+        })
+        finalSyncInFlight = orchestratePromotion(local, operation)
+        try {
+          const outcome = await finalSyncInFlight
+          operation.complete({
+            message: outcome.recovered
+              ? '提升已完成（通过状态对账恢复）；请在新 active 节点手动启动 DSH'
+              : `已提升为节点 ${outcome.relationship.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${outcome.relationship.epoch}）；请在新 active 节点手动启动 DSH`,
+            result: {
+              activeNodeId: outcome.relationship.activeNodeId,
+              epoch: outcome.relationship.epoch,
+              finalSync: outcome.finalSyncResult ?? null,
+              workspaceRefresh: outcome.workspaceRefresh ?? null,
+              dshRefresh: outcome.dshRefresh ?? null,
+            },
+          })
+          await activityLog.action('handover.orchestrated', '后台完成最终同步、刷新待命端与提升', {
+            activeNodeId: outcome.relationship.activeNodeId,
+            epoch: outcome.relationship.epoch,
+            finalSync: outcome.finalSync,
+            workspaceRefresh: outcome.workspaceRefresh ?? null,
+            dshRefresh: outcome.dshRefresh ?? null,
+          })
+          sendJson(response, 200, {
+            ok: true,
+            relationship: outcome.relationship,
+            finalSync: outcome.finalSync,
+            result: {
+              finalSync: outcome.finalSyncResult ?? null,
+              workspaceRefresh: outcome.workspaceRefresh ?? null,
+              dshRefresh: outcome.dshRefresh ?? null,
+            },
+          })
+        } catch (error) {
+          operation.fail(error)
+          throw error
         } finally {
-          handoverInFlight = false
+          finalSyncInFlight = null
         }
         return
       }

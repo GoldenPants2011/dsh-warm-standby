@@ -1,6 +1,6 @@
 # 架构说明
 
-本文说明 `dsh-warm-standby` 0.3.1 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
+本文说明 `dsh-warm-standby` 0.3.2 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 设计目标
 
@@ -19,7 +19,7 @@
 
 | 组件 | 监听 | 职责 |
 | --- | --- | --- |
-| 控制台 HTTP 服务 | `127.0.0.1:43160`（回环） | 同一个控制台页面；active 可操作，待命只读。展示关系、快照、告警、进度与日志 |
+| 控制台 HTTP 服务 | `127.0.0.1:43160`（回环） | 精简控制台：active 可操作、待命只读；展示角色/匹配状态、DSH/工作区/Profile 同步状态、进度、路径映射、提升按钮与折叠日志 |
 | 加密接收代理 | `0.0.0.0:43170`（可配置） | 接收 active 节点推送的快照；执行待命端映射、预览、备份、刷新、清理；提交提升 |
 | 自动同步控制器 | 进程内 | 只在 active 节点运行；按 DSH/工作区安静窗口推送增量到待命端快照 |
 | 启动检测 | 进程内 | 探测本机 DSH 进程；待命端运行 DSH 时告警，不能拦截 |
@@ -59,7 +59,9 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 
 ### 控制面板跟随 active
 
-两节点运行相同控制台。界面与接口都检查 `activeNodeId === nodeId`：只有 active 能执行同步、最终同步、映射/刷新/清理与提升；待命节点页面只读，且所有控制接口返回 `node_not_active`。提升后旧 active 的控制台自动切为只读，新 active 的控制台成为控制面。
+两节点运行相同控制台。界面与接口都检查 `activeNodeId === nodeId`：只有 active 能执行同步、映射、提升（以及隐藏的刷新/备份/清理接口）；待命节点页面只读，且所有控制接口返回 `node_not_active`。提升后旧 active 的控制台自动切为只读，新 active 的控制台成为控制面。
+
+精简界面只显示角色/匹配状态、DSH/工作区/Profile 同步状态、“立即同步”、进度、可折叠路径映射、“提升待命节点为 active”和可折叠活动日志。工作区选择、会话预览、备份/清理、单独刷新等维护入口暂时隐藏，底层接口仍保留。`POST /api/sync/all` 一次推送三类快照；`POST /api/handover/orchestrate` 由后台顺序完成最终同步、刷新待命端（工作区 + DSH/Profile）与提升。配对向导与配对前目录配置默认隐藏，只有 `launcher --pair` 显式进入。
 
 ### 关系一致性
 
@@ -83,7 +85,7 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 
 ### 自动同步
 
-`auto-sync.js` 只在 active 且无提升意图时运行：轮询 DSH 数据与工作区文件的元数据签名，安静窗口达到后推送需要变化的部分（`staging`、`workspaceFiles`）。待命节点不运行自动同步；接收代理不再有目标端自动同步开关。若活动节点是待命身份或存在提升意图，控制器进入 paused。
+`auto-sync.js` 默认开启，只在 active 且无提升意图时运行：轮询 DSH 数据与工作区文件的元数据签名，安静窗口达到后推送需要变化的部分（`staging`、`workspaceFiles`）。控制台不再提供开关；待命节点不运行自动同步；接收代理不再有目标端自动同步开关。若活动节点是待命身份或存在提升意图，控制器进入 paused。Profile 不在后台自动同步范围内，由“立即同步”或提升准备更新。
 
 ## 待命端刷新
 
@@ -119,7 +121,7 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 | 安全与检测 | `src/process-probe.js`、`src/standby-guard.js`、`src/backup-inventory.js`、`src/activity-log.js` | 本机 DSH 进程探测、待命端运行告警、备份盘点/清理、脱敏日志 |
 | 清单与对齐 | `src/manifest.js`、`src/incremental.js`、`src/attachments.js`、`src/credentials.js`、`src/workspace-files.js`、`src/workspace-registry.js`、`src/session-alignment.js`、`src/session-alignment-preview.js`、`src/session-projections.js` | 清单、附件哈希、工作区文件盘点、路径/分组改写与只读预览、标题投影 |
 | 配置/状态 | `src/setup-config.js`、`src/standby-paths.js`、`src/path-mapping.js`、`src/state.js` | 对称 setup、本机节点路径目录、待命端映射、本机状态目录解析 |
-| 前端 | `public/console.js`、`public/index.html`、`public/onboarding.js`、`public/onboarding.html` | 单一控制台（active 可操作/待命只读）与配对向导 |
+| 前端 | `public/console.js`、`public/index.html`、`public/onboarding.js`、`public/onboarding.html` | 精简单一控制台（active 可操作/待命只读）与默认隐藏的配对向导 |
 
 已移除模块：`role-state`、`role-flip`、`role-failback`、`role-startup`、`flow-stage`、`activation-confirmation`、`activation-run`、`activation-preflight`、`source-process-control`、`target-startup-guard`、`receiver-ui-server`、`receiver-main`、`main`、`server`、`activate`、`failback`。原 `probeTargetSystem` 移到 `process-probe.js`。
 
