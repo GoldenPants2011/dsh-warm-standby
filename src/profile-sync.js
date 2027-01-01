@@ -511,10 +511,11 @@ function validateInventory(inventory) {
 
 /** Receiver-side transactional staging of the safe profile projection. */
 export class ProfileStagingStore {
-  constructor({ stateDir, stagingRoot = null }) {
+  constructor({ stateDir, stagingRoot = null, roleSwitchReusable = false }) {
     if (!stateDir) throw new Error('stateDir is required')
     this.stateDir = path.resolve(stateDir)
     this.paths = profileStagingPaths(stateDir, stagingRoot)
+    this.roleSwitchReusable = roleSwitchReusable === true
   }
 
   async readState() {
@@ -673,10 +674,12 @@ export class ProfileStagingStore {
     await mkdir(this.paths.bundles, { recursive: true })
     await rename(filesDir, path.join(this.paths.bundles, bundleId))
     await writeFile(path.join(this.paths.bundles, bundleId, '.profile-inventory.json'), JSON.stringify(plan.inventory, null, 2), 'utf8')
+    const previousState = await this.readState().catch(() => null)
     const state = {
       schema: PROFILE_STAGING_SCHEMA,
       updatedAt: new Date().toISOString(),
       relationship: plan.relationship ?? null,
+      roleSwitchReusable: this.roleSwitchReusable || previousState?.roleSwitchReusable === true,
       bundleId,
       profile: {
         name: plan.inventory.profileName ?? null,

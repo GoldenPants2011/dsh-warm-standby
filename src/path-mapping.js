@@ -100,10 +100,12 @@ async function directoryExists(target) {
 export async function resolveWorkspacePathMappings({
   workspaces = [],
   entries = [],
+  derivedEntries = [],
   targetExists = directoryExists,
   sourcePathExists = directoryExists,
 } = {}) {
   const byWorkspace = new Map(entries.map(entry => [entry.workspaceId, entry]))
+  const derivedByWorkspace = new Map(derivedEntries.map(entry => [entry.workspaceId, entry]))
   const items = []
   for (const workspace of workspaces) {
     const workspaceId = typeof workspace?.id === 'string' ? workspace.id : null
@@ -114,8 +116,10 @@ export async function resolveWorkspacePathMappings({
       ? workspace.path
       : null
     const entry = workspaceId ? byWorkspace.get(workspaceId) : null
+    const derived = workspaceId ? derivedByWorkspace.get(workspaceId) : null
     const excluded = entry?.excluded === true
     const configuredTargetPath = entry?.targetPath?.trim() || null
+    const derivedTargetPath = derived?.targetPath?.trim() || null
     let mode = PATH_MAPPING_MODES.unmapped
     let targetPath = null
     let targetDirectoryExists = null
@@ -124,6 +128,10 @@ export async function resolveWorkspacePathMappings({
       mode = PATH_MAPPING_MODES.excluded
     } else if (configuredTargetPath) {
       targetPath = configuredTargetPath
+      targetDirectoryExists = await targetExists(targetPath)
+      mode = targetDirectoryExists ? PATH_MAPPING_MODES.mapped : PATH_MAPPING_MODES.mappedMissingTarget
+    } else if (derivedTargetPath) {
+      targetPath = derivedTargetPath
       targetDirectoryExists = await targetExists(targetPath)
       mode = targetDirectoryExists ? PATH_MAPPING_MODES.mapped : PATH_MAPPING_MODES.mappedMissingTarget
     } else if (sourcePath && await sourcePathExists(sourcePath)) {
@@ -140,7 +148,13 @@ export async function resolveWorkspacePathMappings({
       sourcePath,
       targetPath,
       configuredTargetPath,
-      prefillTargetPath: configuredTargetPath || sourcePath || '',
+      derivedTargetPath,
+      // Only suggest a path that the standby machine can actually use: a
+      // configured mapping, or an identity mapping whose source directory
+      // exists locally. After a promotion the new active node's workspace
+      // paths (for example D:\...) usually do not exist on the new standby;
+      // prefilling them would point the standby at missing directories.
+      prefillTargetPath: configuredTargetPath || derivedTargetPath || targetPath || '',
       mode,
       excluded,
       targetExists: targetDirectoryExists,
@@ -152,6 +166,7 @@ export async function resolveWorkspacePathMappings({
     mappedCount: items.filter(item => item.mode === PATH_MAPPING_MODES.mapped).length,
     identityCount: items.filter(item => item.mode === PATH_MAPPING_MODES.identity).length,
     configuredCount: items.filter(item => item.configuredTargetPath).length,
+    derivedCount: items.filter(item => item.derivedTargetPath).length,
     unresolvedCount: items.filter(item => [PATH_MAPPING_MODES.unmapped, PATH_MAPPING_MODES.missingSourcePath].includes(item.mode)).length,
     missingTargetCount: items.filter(item => item.mode === PATH_MAPPING_MODES.mappedMissingTarget).length,
     excludedCount: items.filter(item => item.mode === PATH_MAPPING_MODES.excluded).length,
@@ -159,9 +174,87 @@ export async function resolveWorkspacePathMappings({
   return { items, summary }
 }
 
+/** Workspaces whose local directory this standby already has registered. */
+export function deriveLocalTargetPathEntries({ workspaces = [], localWorkspaces = [] } = {}) {
+  const localById = new Map()
+  for (const item of Array.isArray(localWorkspaces) ? localWorkspaces : []) {
+    if (item && typeof item.id === 'string' && item.id
+      && typeof item.path === 'string' && item.path.trim()) {
+      localById.set(item.id, item.path.trim())
+    }
+  }
+  const entries = []
+  for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
+    const workspaceId = typeof workspace?.id === 'string' ? workspace.id : null
+    const localPath = workspaceId ? localById.get(workspaceId) : null
+    if (!workspaceId || !localPath) continue
+    entries.push({
+      workspaceId,
+      title: typeof workspace.title === 'string' ? workspace.title : '',
+      sourcePath: typeof workspace.path === 'string' ? workspace.path : '',
+      targetPath: localPath,
+      excluded: false,
+    })
+  }
+  return entries
+}
+
+/**
+ * Fill a standby's local workspace paths from its own DSH workspace registry.
+ * Workspace ids survive migration, so after a role switch the newly standby
+ * node can map each active workspace back to the directory that node already
+ * uses for it. Explicit targets and exclusions win; extra entries (for
+ * workspaces outside the current active snapshot) are preserved.
+ */
+export function derivePathMappingEntries({
+  workspaces = [],
+  entries = [],
+  localWorkspaces = [],
+} = {}) {
+  const derivedById = new Map(
+    deriveLocalTargetPathEntries({ workspaces, localWorkspaces }).map(entry => [entry.workspaceId, entry]),
+  )
+  const existing = Array.isArray(entries) ? entries.filter(entry => entry && typeof entry.workspaceId === 'string') : []
+  const previousById = new Map(existing.map(entry => [entry.workspaceId, entry]))
+  const merged = []
+  const seen = new Set()
+  let changed = false
+  for (const workspace of Array.isArray(workspaces) ? workspaces : []) {
+    const workspaceId = typeof workspace?.id === 'string' ? workspace.id : null
+    if (!workspaceId || seen.has(workspaceId)) continue
+    seen.add(workspaceId)
+    const previous = previousById.get(workspaceId)
+    const derived = derivedById.get(workspaceId) ?? null
+    if (previous) {
+      const next = { ...previous }
+      if (typeof workspace.title === 'string' && next.title !== workspace.title) {
+        next.title = workspace.title
+        changed = true
+      }
+      if (typeof workspace.path === 'string' && next.sourcePath !== workspace.path) {
+        next.sourcePath = workspace.path
+        changed = true
+      }
+      if (!next.excluded && !next.targetPath && derived?.targetPath) {
+        next.targetPath = derived.targetPath
+        changed = true
+      }
+      merged.push(next)
+    } else if (derived) {
+      merged.push({ ...derived })
+      changed = true
+    }
+  }
+  for (const entry of existing) {
+    if (!seen.has(entry.workspaceId)) merged.push(entry)
+  }
+  return { entries: merged, changed }
+}
+
 export async function loadPathMappingView({
   store,
   stagingState,
+  derivedEntries = [],
   targetExists = directoryExists,
   sourcePathExists = directoryExists,
 }) {
@@ -175,6 +268,7 @@ export async function loadPathMappingView({
   const resolution = await resolveWorkspacePathMappings({
     workspaces,
     entries: config?.entries ?? [],
+    derivedEntries,
     targetExists,
     sourcePathExists,
   })

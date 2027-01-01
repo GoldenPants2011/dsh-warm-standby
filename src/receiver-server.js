@@ -10,7 +10,13 @@ import { APP_INFO } from './app-info.js'
 import { BackupCleanupError, cleanupTargetBackups, inspectTargetBackups } from './backup-inventory.js'
 import { getActivityLogger } from './activity-log.js'
 import { deriveLinkKeys, LinkError, openLinkPayload, sealLinkPayload } from './link-crypto.js'
-import { loadPathMappingView, PathMappingError, PathMappingStore } from './path-mapping.js'
+import { readWorkspaceState } from './environment.js'
+import {
+  deriveLocalTargetPathEntries,
+  loadPathMappingView,
+  PathMappingError,
+  PathMappingStore,
+} from './path-mapping.js'
 import { ProfileInstallError, installStagedProfile } from './profile-install.js'
 import { ProfileStagingStore, ProfileSyncError, readProfileStagingState } from './profile-sync.js'
 import {
@@ -24,6 +30,11 @@ import { createOperationTracker } from './operation-progress.js'
 import { createSessionAlignmentPreviewController } from './session-alignment-preview.js'
 import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging-engine.js'
 import { describeStandbyPaths, resolveStandbyPaths } from './standby-paths.js'
+import {
+  alignRoleSwitchCache,
+  preparePromotedProfileBaseline,
+  realignStagingCacheForRoleSwitch,
+} from './role-switch-cache.js'
 import {
   WorkspaceFilesStagingStore,
   WorkspaceFilesSyncError,
@@ -195,11 +206,51 @@ export function createReceiverServer({
   const openKey = localNode === 'target' ? keys.sourceToTarget : keys.targetToSource
   const sealKey = localNode === 'target' ? keys.targetToSource : keys.sourceToTarget
   const mappingStore = pathMappingStore ?? new PathMappingStore({ stateDir })
-  const mappingView = state => loadPathMappingView({ store: mappingStore, stagingState: state })
   const profileStore = new ProfileStagingStore({ stateDir, stagingRoot: paths.effective.profileStagingDir })
   const workspaceFilesStore = new WorkspaceFilesStagingStore({ stateDir, rootDir: paths.effective.workspaceFilesStagingDir })
   const activityLog = getActivityLogger({ stateDir, app: 'node', logsDir: paths.effective.logsDir })
   const operations = progress ?? createOperationTracker()
+  let mappingQueue = Promise.resolve()
+  const withMappingLock = task => {
+    const run = mappingQueue.then(task, task)
+    mappingQueue = run.then(() => {}, () => {})
+    return run
+  }
+
+  async function localMappingWorkspaces() {
+    if (!dshHome) return []
+    try {
+      const state = await readWorkspaceState(dshHome, [])
+      return Array.isArray(state.items) ? state.items : []
+    } catch {
+      return []
+    }
+  }
+
+  async function derivedTargetMappings(state) {
+    const workspaces = Array.isArray(state?.manifest?.workspace?.workspaces)
+      ? state.manifest.workspace.workspaces
+      : []
+    if (workspaces.length === 0 || !dshHome) return []
+    const localWorkspaces = await localMappingWorkspaces()
+    if (localWorkspaces.length === 0) return []
+    return deriveLocalTargetPathEntries({ workspaces, localWorkspaces })
+  }
+
+  async function loadMappingViewForState(state) {
+    // Derived targets are presented in the view (and used by refresh/apply)
+    // but are not persisted automatically. Writing path-mapping.json here
+    // would advance its updatedAt after a refresh and falsely invalidate the
+    // standby freshness record. A user save persists the prefilled paths.
+    const derivedEntries = await derivedTargetMappings(state)
+    return loadPathMappingView({ store: mappingStore, stagingState: state, derivedEntries })
+  }
+
+  /** Serialize mapping reads/writes; a cached staging snapshot may fill blanks automatically. */
+  function mappingView(state) {
+    return withMappingLock(() => loadMappingViewForState(state))
+  }
+
   const sessionPreview = createSessionAlignmentPreviewController({
     receiver,
     stateDir,
@@ -319,6 +370,15 @@ export function createReceiverServer({
   }
 
   async function ensureBaselineForSender(sender) {
+    // A cache written while this node was active is a valid baseline for the
+    // peer once it becomes active in the next epoch. Adopt it instead of
+    // archiving it, which would force every object to be uploaded again.
+    await alignRoleSwitchCache({
+      stateDir,
+      relationship: sender,
+      trusted: false,
+      localNodeId: localNode,
+    })
     const staging = await receiver.readState().catch(() => null)
     if (staging && !sameRelationship(staging.relationship, sender)) {
       await archiveStagingBaseline()
@@ -412,6 +472,10 @@ export function createReceiverServer({
       || !input.mappings || typeof input.mappings !== 'object' || Array.isArray(input.mappings)) {
       throw new ReceiverError('invalid_path_mapping_request', '路径映射请求需要 mappings 对象。')
     }
+    // Keep paths derived from this standby's own DSH registry when a partial
+    // save does not resubmit every workspace.
+    const derivedEntries = await derivedTargetMappings(state)
+    const derivedById = new Map(derivedEntries.map(entry => [entry.workspaceId, entry]))
     const workspaces = Array.isArray(state?.manifest?.workspace?.workspaces)
       ? state.manifest.workspace.workspaces
       : []
@@ -439,7 +503,9 @@ export function createReceiverServer({
         workspaceId: workspace.id,
         title: typeof workspace.title === 'string' ? workspace.title : '',
         sourcePath: typeof workspace.path === 'string' ? workspace.path : '',
-        targetPath: hasSubmitted ? input.mappings[workspace.id].trim() : (previous?.targetPath ?? ''),
+        targetPath: hasSubmitted
+          ? input.mappings[workspace.id].trim()
+          : (previous?.targetPath || derivedById.get(workspace.id)?.targetPath || ''),
         excluded: excludedIds.has(workspace.id),
       })
     }
@@ -447,10 +513,18 @@ export function createReceiverServer({
       if (!workspaceById.has(workspaceId)) entries.push(entry)
     }
     await mappingStore.write({ entries })
-    return mappingView(state)
+    return loadMappingViewForState(state)
   }
 
   async function statusPayload(local, sender) {
+    if (sender) {
+      await alignRoleSwitchCache({
+        stateDir,
+        relationship: sender,
+        trusted: false,
+        localNodeId: localNode,
+      })
+    }
     const state = await receiver.readState().catch(() => null)
     const workspaceState = await readWorkspaceFilesStagingState(stateDir).catch(() => null)
     const profileState = await readProfileStagingState(stateDir).catch(() => null)
@@ -469,24 +543,29 @@ export function createReceiverServer({
       receivedAt: new Date().toISOString(),
       relationship: relationshipSummary(local),
       localIsActive: local.activeNodeId === local.nodeId,
-      staging: receiver.summary(displayState),
+      staging: {
+        ...receiver.summary(displayState),
+        roleSwitchReusable: displayState?.roleSwitchReusable === true,
+      },
       workspaceFiles: displayWorkspace
         ? {
             exists: true,
             updatedAt: displayWorkspace.updatedAt,
             relationship: displayWorkspace.relationship ?? null,
+            roleSwitchReusable: displayWorkspace.roleSwitchReusable === true,
             summary: displayWorkspace.summary ?? null,
           }
-        : { exists: false, updatedAt: null, relationship: null, summary: null },
+        : { exists: false, updatedAt: null, relationship: null, roleSwitchReusable: false, summary: null },
       profile: displayProfile
         ? {
             exists: true,
             updatedAt: displayProfile.updatedAt,
             relationship: displayProfile.relationship ?? null,
+            roleSwitchReusable: displayProfile.roleSwitchReusable === true,
             profile: displayProfile.profile ?? null,
             bundleId: displayProfile.bundleId ?? null,
           }
-        : { exists: false, updatedAt: null, relationship: null, profile: null, bundleId: null },
+        : { exists: false, updatedAt: null, relationship: null, roleSwitchReusable: false, profile: null, bundleId: null },
       mapping: view
         ? {
             configExists: view.configExists,
@@ -591,6 +670,7 @@ export function createReceiverServer({
                   source: usable.source,
                   manifest: usable.manifest,
                   relationship: usable.relationship ?? null,
+                  roleSwitchReusable: usable.roleSwitchReusable === true,
                 }
               : { exists: false },
           }
@@ -678,14 +758,21 @@ export function createReceiverServer({
           const { sender } = await requireActiveSender(requestPayload)
           await ensureBaselineForSender(sender)
           const state = await receiver.readState()
-          let view = await mappingView(state)
-          if (requestPayload.mapping !== undefined && requestPayload.mapping !== null) {
-            try {
-              view = await saveMapping(requestPayload, state)
-            } catch (error) {
-              if (error instanceof PathMappingError) throw new ReceiverError(error.code, error.message)
-              throw error
+          let view
+          const saving = requestPayload.mapping !== undefined && requestPayload.mapping !== null
+          await withMappingLock(async () => {
+            if (saving) {
+              try {
+                view = await saveMapping(requestPayload, state)
+              } catch (error) {
+                if (error instanceof PathMappingError) throw new ReceiverError(error.code, error.message)
+                throw error
+              }
+            } else {
+              view = await loadMappingViewForState(state)
             }
+          })
+          if (saving) {
             await activityLog.action('path_mapping.save', '保存待命端路径映射', {
               workspaceCount: view.workspaces.length,
               mappedCount: view.summary?.mappedCount ?? 0,
@@ -955,11 +1042,39 @@ export function createReceiverServer({
             throw new ReceiverError(error.code ?? 'promotion_rejected', error.message)
           }
           const written = await relationshipStore.write(accepted)
+          // The former standby cache now becomes this active node's local
+          // mirror baseline. Re-key it to the sender view receivers will use
+          // for this node and let the next final sync reuse the mirrored
+          // Profile without uploading it again.
+          const cacheAlignment = await alignRoleSwitchCache({
+            stateDir,
+            relationship: written,
+            trusted: true,
+            localNodeId: localNode,
+          })
+          const cacheStateForMapping = await receiver.readState().catch(() => null)
+          const mappingForAlignment = cacheStateForMapping
+            ? await mappingView(cacheStateForMapping).catch(() => null)
+            : null
+          const cacheRealignment = await realignStagingCacheForRoleSwitch({
+            stateDir,
+            stagingDir: paths.effective.stagingDir,
+            mappingView: mappingForAlignment,
+            sender: written,
+          })
+          const promotedProfile = await preparePromotedProfileBaseline({
+            stateDir,
+            dshHome,
+            profileName: profileFolder,
+          }).catch(() => null)
           await activityLog.action('relationship.promote', `待命节点提升为 active（epoch ${written.epoch}）`, {
             previousActiveNodeId: sender.nodeId,
             activeNodeId: written.activeNodeId,
             epoch: written.epoch,
             refresh: freshness.parts,
+            cacheAlignment,
+            cacheRealignment,
+            profileBaselinePrepared: Boolean(promotedProfile),
           })
           payload = {
             ok: true,

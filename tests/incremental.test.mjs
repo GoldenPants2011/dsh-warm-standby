@@ -281,6 +281,28 @@ test('refuses to compare a baseline from a different DSH home or profile', async
   assert.equal(diff.sessions.added.length, 0)
 })
 
+test('a role-switch baseline may compare across DSH homes while still verifying session content', async t => {
+  const home = await temporaryHome(t)
+  const bytes = Buffer.concat([
+    frame({ type: 'session', version: 4, id: 'alpha' }),
+    frame({ seq: 1 }),
+  ])
+  const entry = sessionEntry('alpha', bytes)
+  await writeSession(home, entry, bytes)
+  const baseline = baselineRecord(sampleManifest('C:\\old-active-dsh', [entry]))
+  const current = sampleManifest(home, [sessionEntry('alpha', bytes)])
+  const strict = await compareManifestToBaseline({ current, baseline })
+  assert.equal(strict.compatible, false)
+  const reusable = await compareManifestToBaseline({ current, baseline, allowRoleSwitchBaseline: true })
+  assert.equal(reusable.compatible, true)
+  assert.equal(reusable.ready, true)
+  assert.equal(reusable.summary.changed, false)
+  assert.equal(reusable.summary.needsTransfer, false)
+  assert.equal(reusable.sessions.unchanged, 1)
+  assert.equal(reusable.sessions.added.length, 0)
+  assert.equal(reusable.sessions.replaced.length, 0)
+})
+
 test('counts invalid new sessions, invalid objects and invalid aliases as blockers', async t => {
   const home = await temporaryHome(t)
   const baseline = baselineRecord(sampleManifest(home, []))

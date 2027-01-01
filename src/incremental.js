@@ -175,15 +175,21 @@ function emptyDiff(baselineRecordedAt, message = null) {
  * baseline's exact complete prefix; otherwise the whole session file is
  * marked for replacement. This function only reads the source prefix.
  */
-export async function compareManifestToBaseline({ current, baseline }) {
+export async function compareManifestToBaseline({ current, baseline, allowRoleSwitchBaseline = false }) {
   const previous = baseline.manifest
   if (previous.schema !== current.schema) {
     return emptyDiff(baseline.recordedAt, '基线清单模式版本与当前清单不一致；请清除并重新记录基线。')
   }
-  const compatible = previous.dsh?.home === current.dsh?.home
-    && previous.dsh?.profile === current.dsh?.profile
+  // A role-switch mirror was produced on the other node. Once the cache is
+  // adopted by the new active node its dsh.home/profile naturally differ, but
+  // sessions are still identified by stable id + verified frame prefix and
+  // attachment/workspace objects by content digest. Only explicitly reusable
+  // baselines may cross that boundary.
+  const compatible = allowRoleSwitchBaseline === true
+    || (previous.dsh?.home === current.dsh?.home
+      && previous.dsh?.profile === current.dsh?.profile)
   if (!compatible) {
-    return emptyDiff(baseline.recordedAt, '基线记录的 DSH 数据目录或 profile 与当前源端不一致；请清除并重新记录基线。')
+    return emptyDiff(baseline.recordedAt, '基线记录的 DSH 数据目录或 profile 与当前源端不一致，且基线不可跨角色复用；请清除并重新记录基线。')
   }
 
   const issues = []

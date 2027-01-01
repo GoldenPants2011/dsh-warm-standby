@@ -72,6 +72,7 @@ export async function syncToStaging({
   const diff = await compareManifestToBaseline({
     current: currentManifest,
     baseline: baselineRecord,
+    allowRoleSwitchBaseline: targetState?.roleSwitchReusable === true,
   })
   if (!diff.compatible) {
     throw new LinkError('staging_source_mismatch', diff.message ?? '目标暂存来自另一个源端。')

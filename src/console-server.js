@@ -30,6 +30,12 @@ import {
 import { syncToStaging } from './staging-sync.js'
 import { readStagingState } from './staging-engine.js'
 import { resolveStandbyPaths, describeStandbyPaths } from './standby-paths.js'
+import {
+  activeSenderRelationship,
+  alignRoleSwitchCache,
+  LocalMirrorLinkClient,
+  realignStagingCacheForRoleSwitch,
+} from './role-switch-cache.js'
 import { scanWorkspaceFiles } from './workspace-files.js'
 import {
   computeProfileSourceSignature,
@@ -310,6 +316,21 @@ export function createNodeConsole({
     })
   }
 
+  const createLocalMirrorClient = () => new LocalMirrorLinkClient({
+    stateDir: effectiveStateDir,
+    paths: standbyPaths.effective,
+    ...(Number.isInteger(linkChunkBytes) && linkChunkBytes > 0 ? { chunkBytes: linkChunkBytes } : {}),
+  })
+
+  const alignLocalMirrorForActive = async local => {
+    await alignRoleSwitchCache({
+      stateDir: effectiveStateDir,
+      relationship: activeSenderRelationship(relationshipSummary(local)),
+      trusted: true,
+      localNodeId: nodeId,
+    })
+  }
+
   const isOperationInFlight = () => Boolean(
     stagingSyncInFlight || profileSyncInFlight || workspaceSyncInFlight || finalSyncInFlight || handoverInFlight,
   )
@@ -356,6 +377,12 @@ export function createNodeConsole({
     const plan = planRelationshipReconciliation(local, peerRelationship)
     if (plan.adopted) {
       const written = await relationshipStore.write(plan.state)
+      await alignRoleSwitchCache({
+        stateDir: effectiveStateDir,
+        relationship: activeSenderRelationship(relationshipSummary(written)),
+        trusted: true,
+        localNodeId: nodeId,
+      })
       await activityLog.action('relationship.adopt_promotion', '采用对端已提交的计划内提升结果', {
         activeNodeId: written.activeNodeId,
         epoch: written.epoch,
@@ -557,23 +584,75 @@ export function createNodeConsole({
       relationship: relationshipSummary(local),
       onProgress,
     })
-    return { manifest: current, result }
+    onProgress?.({ phase: 'mirror', message: '写入活动节点本地缓存镜像（DSH 快照）' })
+    await alignLocalMirrorForActive(local)
+    let mirrorResult
+    try {
+      mirrorResult = await syncToStaging({
+        currentManifest: current,
+        client: createLocalMirrorClient(),
+        relationship: relationshipSummary(local),
+      })
+    } catch (error) {
+      throw Object.assign(
+        new Error(`对端 DSH 快照已同步，但活动节点本地缓存镜像写入失败：${error.message}`),
+        { code: 'local_cache_mirror_failed', statusCode: 500, cause: error },
+      )
+    }
+    return {
+      manifest: current,
+      result: {
+        ...result,
+        localMirror: {
+          synced: mirrorResult.synced === true,
+          unchanged: mirrorResult.unchanged === true,
+          uploadedBytes: mirrorResult.uploaded?.bytes ?? 0,
+          uploadedItems: mirrorResult.uploaded?.count ?? 0,
+          updatedAt: mirrorResult.target?.updatedAt ?? null,
+        },
+      },
+    }
   }
 
   async function performWorkspaceSync({ local, manifest = null, onProgress = null } = {}) {
     const current = manifest ?? await currentManifest()
     const selection = await readWorkspaceFilesSelection(effectiveStateDir)
     const client = await createPeerClient()
-    const result = await syncWorkspaceFilesToTarget({
+    const params = {
       workspaces: Array.isArray(current?.workspace?.workspaces) ? current.workspace.workspaces : [],
       selectedOptionals: selection?.selectedOptionals ?? [],
       excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
-      client,
       relationship: relationshipSummary(local),
+    }
+    const result = await syncWorkspaceFilesToTarget({
+      ...params,
+      client,
       onProgress,
       hashCache: workspaceFileHashCache,
     })
-    return result
+    onProgress?.({ phase: 'mirror', message: '写入活动节点本地缓存镜像（工作区文件对象）' })
+    await alignLocalMirrorForActive(local)
+    let mirrorResult
+    try {
+      mirrorResult = await syncWorkspaceFilesToTarget({
+        ...params,
+        client: createLocalMirrorClient(),
+        hashCache: workspaceFileHashCache,
+      })
+    } catch (error) {
+      throw Object.assign(
+        new Error(`对端工作区快照已同步，但活动节点本地缓存镜像写入失败：${error.message}`),
+        { code: 'local_cache_mirror_failed', statusCode: 500, cause: error },
+      )
+    }
+    return {
+      ...result,
+      localMirror: {
+        uploadedObjects: mirrorResult.uploadedObjects ?? 0,
+        uploadedBytes: mirrorResult.uploadedBytes ?? 0,
+        updatedAt: mirrorResult.staged?.updatedAt ?? null,
+      },
+    }
   }
 
   async function performProfileSync({ local, onProgress = null, useSignature = false } = {}) {
@@ -587,12 +666,41 @@ export function createNodeConsole({
     if (useSignature) {
       signature = await computeProfileSourceSignature({ profileDir })
       const previous = await readProfileSyncSignature(effectiveStateDir)
-      if (previous?.signature === signature.signature
+      const peerProfile = peerCache.status?.profile ?? null
+      const signatureMatches = previous?.signature === signature.signature
         && previous.profileFolder === signature.profileFolder
+      if (signatureMatches
         && typeof previous.bundleId === 'string' && previous.bundleId
-        && peerCache.status?.profile?.exists === true
-        && peerCache.status?.profile?.bundleId === previous.bundleId) {
+        && peerProfile?.exists === true
+        && peerProfile.bundleId === previous.bundleId) {
         onProgress?.({ phase: 'profile', message: 'Profile 未变化，复用待命端已有快照' })
+        return {
+          synced: false,
+          unchanged: true,
+          skipped: true,
+          syncId: null,
+          files: signature.files,
+          bytes: signature.bytes,
+          bundles: signature.bundles,
+          chunks: 0,
+          staged: null,
+        }
+      }
+      // This record was written when this node was promoted and its profile
+      // had just been installed from the old active's mirrored Profile. The
+      // signature still matches, so bind it to whatever bundle id the now
+      // standby (old active) mirror exposes and skip the upload.
+      if (signatureMatches
+        && previous.awaitingPeerBundle === true
+        && peerProfile?.exists === true
+        && typeof peerProfile.bundleId === 'string' && peerProfile.bundleId) {
+        await writeProfileSyncSignature(effectiveStateDir, {
+          ...previous,
+          bundleId: peerProfile.bundleId,
+          awaitingPeerBundle: false,
+          updatedAt: new Date().toISOString(),
+        })
+        onProgress?.({ phase: 'profile', message: 'Profile 未变化，复用待命端已有镜像快照' })
         return {
           synced: false,
           unchanged: true,
@@ -612,6 +720,21 @@ export function createNodeConsole({
       relationship: relationshipSummary(local),
       onProgress,
     })
+    onProgress?.({ phase: 'profile', message: '写入活动节点本地缓存镜像（Profile）' })
+    await alignLocalMirrorForActive(local)
+    let mirrorResult
+    try {
+      mirrorResult = await syncProfileToTarget({
+        profileDir,
+        client: createLocalMirrorClient(),
+        relationship: relationshipSummary(local),
+      })
+    } catch (error) {
+      throw Object.assign(
+        new Error(`对端 Profile 已同步，但活动节点本地缓存镜像写入失败：${error.message}`),
+        { code: 'local_cache_mirror_failed', statusCode: 500, cause: error },
+      )
+    }
     if (useSignature && signature) {
       await writeProfileSyncSignature(effectiveStateDir, {
         signature: signature.signature,
@@ -627,6 +750,11 @@ export function createNodeConsole({
       ...result,
       skipped: false,
       bundles: result.staged?.profile?.bundles?.length ?? signature?.bundles ?? 0,
+      localMirror: {
+        files: mirrorResult.files ?? 0,
+        bytes: mirrorResult.bytes ?? 0,
+        syncId: mirrorResult.syncId ?? null,
+      },
     }
   }
 
@@ -911,8 +1039,49 @@ export function createNodeConsole({
     let intent = null
     try {
       operation?.update({ phase: 'promote', message: '发送计划内提升并等待待命节点确认' })
+      // The standby's mapping view describes how this active's workspaces map
+      // onto the next active node. Capture it before roles change so this
+      // node's local mirror can be rewritten to the new active's path layout.
+      let mirrorMapping = peerCache.status?.mapping ?? null
+      if (!mirrorMapping) {
+        await refreshPeerStatus()
+        mirrorMapping = peerCache.status?.mapping ?? null
+      }
+      let prealignment = null
+      const prepareLocalMirrorAfterPromotion = async relationshipState => {
+        const sender = activeSenderRelationship(relationshipSummary(relationshipState))
+        const alignment = await alignRoleSwitchCache({
+          stateDir: effectiveStateDir,
+          relationship: sender,
+          trusted: true,
+          localNodeId: nodeId,
+        })
+        const prealigned = prealignment?.realigned === true || prealignment?.reason === 'already_aligned'
+        const realignment = prealigned
+          ? { realigned: false, reason: 'already_aligned_before_promotion' }
+          : await realignStagingCacheForRoleSwitch({
+              stateDir: effectiveStateDir,
+              stagingDir: standbyPaths.effective.stagingDir,
+              mappingView: mirrorMapping,
+              sender,
+            })
+        return { alignment, realignment, prealignment }
+      }
       intent = createPromotionIntent(await relationshipStore.ensure())
       await relationshipStore.write(intent)
+      // Rewrite this node's mirror before the peer can commit the promotion.
+      // Otherwise the newly active peer's auto-sync can start against the
+      // old-path cache, then fail its batch when the post-commit realignment
+      // advances updatedAt again. The rewrite is idempotent and keeps the
+      // current sender relationship until the promotion result is known.
+      operation?.update({ phase: 'promote', message: '将本地缓存对齐到下一 active 的路径空间' })
+      prealignment = await realignStagingCacheForRoleSwitch({
+        stateDir: effectiveStateDir,
+        stagingDir: standbyPaths.effective.stagingDir,
+        mappingView: mirrorMapping,
+        sender: activeSenderRelationship(relationshipSummary(intent)),
+      }).catch(error => ({ realigned: false, reason: 'error', error: error?.message ?? String(error) }))
+      operation?.update({ phase: 'promote', message: '发送计划内提升并等待待命节点确认' })
       const client = await createPeerClient({ timeoutMs: 30000 })
       let peerResponse
       try {
@@ -927,8 +1096,9 @@ export function createNodeConsole({
           const recovered = planRelationshipReconciliation(intent, peerAfter)
           if (recovered.adopted) {
             await relationshipStore.write(recovered.state)
+            const mirrorPreparation = await prepareLocalMirrorAfterPromotion(recovered.state)
             await refreshPeerStatus()
-            return { relationship: relationshipSummary(recovered.state), finalSync, recovered: true }
+            return { relationship: relationshipSummary(recovered.state), finalSync, recovered: true, mirrorPreparation }
           }
         }
         await relationshipStore.write({ ...intent, handover: null })
@@ -947,13 +1117,19 @@ export function createNodeConsole({
         }
       }
       await relationshipStore.write(completed)
+      // This node becomes the standby. Its local mirror was the baseline for
+      // what it pushed to the peer, which is now active; re-key it to the new
+      // active sender and rewrite its paths so the receiver accepts it without
+      // archiving or re-uploading path-bearing sessions.
+      const mirrorPreparation = await prepareLocalMirrorAfterPromotion(completed)
       await activityLog.action('handover.promote', `完成计划内提升，活动节点为 ${completed.activeNodeId}`, {
         activeNodeId: completed.activeNodeId,
         epoch: completed.epoch,
         finalSync,
+        mirrorPreparation,
       })
       await refreshPeerStatus()
-      return { relationship: relationshipSummary(completed), finalSync, recovered: false }
+      return { relationship: relationshipSummary(completed), finalSync, recovered: false, mirrorPreparation }
     } finally {
       handoverInFlight = false
     }

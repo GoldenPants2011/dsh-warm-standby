@@ -8,6 +8,7 @@ import {
   PathMappingStore,
   PATH_MAPPING_FILE,
   PATH_MAPPING_SCHEMA,
+  deriveLocalTargetPathEntries,
   resolveWorkspacePathMappings,
 } from '../src/path-mapping.js'
 
@@ -114,6 +115,85 @@ test('workspace path mapping distinguishes mapped, identity, unmapped and missin
   assert.equal(result.items.find(item => item.workspaceId === 'w1').prefillTargetPath, 'D:\\mapped-existing')
   assert.equal(result.items.find(item => item.workspaceId === 'w2').prefillTargetPath, 'D:\\mapped-missing')
   assert.equal(result.items.find(item => item.workspaceId === 'w3').prefillTargetPath, 'X:\\same-path')
-  assert.equal(result.items.find(item => item.workspaceId === 'w4').prefillTargetPath, 'C:\\source\\c')
+  assert.equal(result.items.find(item => item.workspaceId === 'w4').prefillTargetPath, '')
   assert.equal(result.items.find(item => item.workspaceId === 'w5').prefillTargetPath, '')
+})
+
+test('path mapping does not prefill active-node paths that do not exist on the standby', async () => {
+  const result = await resolveWorkspacePathMappings({
+    workspaces: [
+      { id: 'w1', title: 'Workspace A', path: 'D:\\Active\\WorkspaceA' },
+      { id: 'w2', title: 'default-workspace', path: 'D:\\default-workspace' },
+    ],
+    entries: [],
+    targetExists: async () => false,
+    sourcePathExists: async () => false,
+  })
+  const w1 = result.items.find(item => item.workspaceId === 'w1')
+  const w2 = result.items.find(item => item.workspaceId === 'w2')
+  assert.equal(w1.mode, 'unmapped')
+  assert.equal(w1.targetPath, null)
+  assert.equal(w1.prefillTargetPath, '')
+  assert.equal(w2.mode, 'unmapped')
+  assert.equal(w2.targetPath, null)
+  assert.equal(w2.prefillTargetPath, '')
+  assert.equal(result.summary.unresolvedCount, 2)
+})
+
+test('standby-local targets derived from the DSH registry fill blanks without overriding explicit mappings', async () => {
+  const workspaces = [
+    { id: 'w1', title: 'Workspace A', path: 'D:\\Active\\WorkspaceA' },
+    { id: 'w2', title: 'default-workspace', path: 'D:\\Active\\default-workspace' },
+    { id: 'w3', title: 'Workspace C', path: 'D:\\Active\\WorkspaceC' },
+  ]
+  const localWorkspaces = [
+    { id: 'w1', title: 'Workspace A', path: 'F:\\Local\\WorkspaceA' },
+    { id: 'w2', title: 'default-workspace', path: 'D:\\Local\\default-workspace' },
+    { id: 'w3', title: 'Workspace C', path: 'G:\\Local\\WorkspaceC' },
+    { id: 'w4', title: 'Workspace D', path: 'F:\\Local\\OnlyHere' },
+  ]
+  const derivedEntries = deriveLocalTargetPathEntries({ workspaces, localWorkspaces })
+  assert.deepEqual(derivedEntries.map(item => [item.workspaceId, item.targetPath]), [
+    ['w1', 'F:\\Local\\WorkspaceA'],
+    ['w2', 'D:\\Local\\default-workspace'],
+    ['w3', 'G:\\Local\\WorkspaceC'],
+  ])
+  assert.equal(derivedEntries.some(item => item.workspaceId === 'w4'), false)
+
+  const existingTargets = new Set([
+    'C:\\explicit-a',
+    'D:\\Local\\default-workspace',
+    'G:\\Local\\WorkspaceC',
+  ])
+  const result = await resolveWorkspacePathMappings({
+    workspaces,
+    entries: [{ workspaceId: 'w1', targetPath: 'C:\\explicit-a' }],
+    derivedEntries,
+    // The active paths exist on this machine too, but a configured or derived
+    // standby-local target must win over identity mapping.
+    targetExists: async target => existingTargets.has(target),
+    sourcePathExists: async () => true,
+  })
+  const byId = Object.fromEntries(result.items.map(item => [item.workspaceId, item]))
+  assert.equal(byId.w1.mode, 'mapped')
+  assert.equal(byId.w1.targetPath, 'C:\\explicit-a')
+  assert.equal(byId.w1.configuredTargetPath, 'C:\\explicit-a')
+  assert.equal(byId.w2.mode, 'mapped')
+  assert.equal(byId.w2.configuredTargetPath, null)
+  assert.equal(byId.w2.derivedTargetPath, 'D:\\Local\\default-workspace')
+  assert.equal(byId.w2.targetPath, 'D:\\Local\\default-workspace')
+  assert.equal(byId.w2.prefillTargetPath, 'D:\\Local\\default-workspace')
+  assert.equal(byId.w3.mode, 'mapped')
+  assert.equal(result.summary.configuredCount, 1)
+  assert.equal(result.summary.derivedCount, 3)
+  assert.equal(result.summary.mappedCount, 3)
+
+  const missing = await resolveWorkspacePathMappings({
+    workspaces,
+    entries: [],
+    derivedEntries,
+    targetExists: async () => false,
+    sourcePathExists: async () => true,
+  })
+  assert.equal(missing.items.every(item => item.mode === 'mapped_missing_target'), true)
 })

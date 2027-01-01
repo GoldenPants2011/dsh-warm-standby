@@ -1,5 +1,10 @@
 const root = document.querySelector('#app')
 
+let pointerDownInside = false
+root.addEventListener('pointerdown', () => { pointerDownInside = true })
+window.addEventListener('pointerup', () => { pointerDownInside = false })
+window.addEventListener('pointercancel', () => { pointerDownInside = false })
+
 const state = {
   status: null,
   statusError: null,
@@ -158,6 +163,12 @@ function initMappingDraft(force = false) {
   state.mappingDirty = false
 }
 
+function hasTextSelection() {
+  const selection = window.getSelection?.()
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false
+  return root.contains(selection.anchorNode) || root.contains(selection.focusNode)
+}
+
 async function loadStatus() {
   try {
     const status = await api('/api/status')
@@ -196,7 +207,7 @@ async function runAction(label, action) {
   }
   state.busy = label
   setNotice(null, null)
-  render()
+  render(true)
   try {
     await action()
     setNotice('success', `${label}完成。`)
@@ -425,11 +436,11 @@ function renderMappingCard(status) {
           'div',
           { className: 'console-workspace' },
           h('div', { className: 'item-head' }, h('strong', null, entry.title || workspaceId)),
-          h('div', { className: 'item-path mono small' }, entry.sourcePath || '—'),
+          h('div', { className: 'item-path mono small' }, `当前 active 路径：${entry.sourcePath || '—'}`),
           h('input', {
             className: 'mapping-input console-input',
             type: 'text',
-            placeholder: '待命端目标目录绝对路径',
+            placeholder: '待命端目标目录绝对路径（需在待命端本机存在）',
             value: entry.targetPath,
             disabled: Boolean(state.busy) || !active,
             onInput: event => {
@@ -471,7 +482,7 @@ function renderMappingCard(status) {
         ),
       )
   return card(
-    { title: '待命端路径映射', note: '路径映射属于待命端本机；由 active 面板经加密链路查看和修改。' },
+    { title: '待命端路径映射', note: '路径映射属于待命端本机；由 active 面板经加密链路查看和修改。上方是当前 active 的工作区路径；下方应填待命端本机实际存在的目录，不能直接照抄不存在的 active 路径。' },
     h('details', {
       className: 'console-collapse',
       open: state.mappingOpen,
@@ -557,10 +568,16 @@ function renderLogs(status) {
   )
 }
 
-function render() {
+function render(force = false) {
   const focused = document.activeElement
   const editing = focused && ['INPUT', 'TEXTAREA', 'SELECT'].includes(focused.tagName)
-  if (editing && state.status) return
+  if (!force && state.status) {
+    if (editing) return
+    // Polling must not replace the DOM while the user is dragging or holding
+    // a text selection. Replacing nodes collapses the selection and makes it
+    // hard to copy a single line of panel text.
+    if (pointerDownInside || hasTextSelection()) return
+  }
   if (!state.status) {
     root.replaceChildren(h('div', { className: 'card loading-card', role: 'status' }, state.statusError ? `状态读取失败：${state.statusError.message}` : '正在加载控制台…'))
     return

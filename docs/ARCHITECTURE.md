@@ -1,6 +1,6 @@
 # 架构说明
 
-本文说明 `dsh-warm-standby` 0.4.2 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
+本文说明 `dsh-warm-standby` 0.4.4 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 设计目标
 
@@ -71,7 +71,7 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 
 ## 同步与基线
 
-### 唯一基线
+### 待命端基线与 active 本地镜像
 
 待命端的暂存状态保存已提交快照：
 
@@ -79,9 +79,19 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 - 工作区文件快照：`workspace-files-staging-state.json` + `workspace-files-staging/`（内容寻址对象）。
 - Profile 快照：`profile-staging-state.json` + `profile-staging/bundles/`。
 
-每个已提交状态都带有提交它的发送方关系摘要（`relationshipId`、`nodeId`、`epoch`）。活动节点推送时，接收代理先调用 `ensureBaselineForSender`：若旧快照不属于当前发送方的同关系/同代次，就把旧暂存目录归档到 `baseline-resets/<时间>-<类别>/` 并清除状态，随后做全量同步。因此首次同步、换方向后的首次同步都会自动全量；之后使用待命端快照做增量。源端没有用户可管理的独立基线。
+每个已提交状态都带有提交它的发送方关系摘要（`relationshipId`、`nodeId`、`epoch`）。活动节点在把快照推送到对端的同时，通过 `LocalMirrorLinkClient` 把相同的 DSH 暂存、工作区对象、Profile 暂存与状态文件写入本机 `paths.json` 指定的目录，因此 active 本地也有一份镜像基线。这些镜像/接收缓存标记 `roleSwitchReusable`。
 
-`StagingReceiver` 负责 DSH 快照批次校验/提交；`workspace-files-sync` 负责内容寻址工作区对象；`profile-sync` 负责 Profile 投影；`staging-sync`/`auto-sync` 在 active 节点发起。
+活动节点推送时，接收代理先调用 `ensureBaselineForSender`，其中先执行 `alignRoleSwitchCache`：
+
+- 状态关系与发送方一致时直接采用。
+- 缓存标记为可跨角色复用、属于同一 `relationshipId`、记录方是本机上一代 active、发送方是固定对端且 `epoch = 记录 epoch + 1` 时，把缓存重新归属到新 active，不归档。
+- 只有仍与发送方不一致的缓存才归档到 `baseline-resets/<时间>-<类别>/` 并清除状态，随后走正常全量/增量同步。
+
+计划内提升时，旧 active 在写入提升意图后、发送 `promotion-commit` 前，先用提升前的映射对本地镜像执行 `realignStagingCacheForRoleSwitch`（此时仍保留旧 active 的发送方关系），使缓存先进入新 active 的路径空间。新 active 的接收端在 `promotion-commit` 中、旧 active 在完成自身关系切换后，再执行 `alignRoleSwitchCache` 完成归属转换。`realignStagingCacheForRoleSwitch` 用映射把缓存会话的 `cwd`/`path` 与分组改写为新 active 的路径，移除不会进入新 active 的会话，并用同一注册表改写逻辑更新缓存中的 `workspace.json` 与 manifest；若映射/对齐计划不完整则不改写并回退为普通 diff 上传。该函数是幂等的：缓存已经位于目标路径空间时返回 `already_aligned` 且不推进 `updatedAt`，避免新 active 提交后立即开始的自动同步批次在旧 active 事后再次对齐时遇到 `staging_base_changed`。Profile 在提升提交时记录新 active 当前 Profile 签名，并将首次完整同步绑定到旧 active 镜像的 Profile `bundleId`，签名未变化时跳过重复上传。
+
+`staging-sync` 对可跨角色复用的基线允许 `dsh.home`/`dsh.profile` 不同的比较；会话仍按稳定 ID、完整帧数/字节数与 Zstd 前缀哈希验证，附件与工作区对象仍按内容寻址摘要复用。源端没有用户可管理的独立基线。
+
+`StagingReceiver` 负责 DSH 快照批次校验/提交；`workspace-files-sync` 负责内容寻址工作区对象；`profile-sync` 负责 Profile 投影；`role-switch-cache.js` 负责 active 本地镜像、缓存归属转换、路径改写对齐与提升时的 Profile 基线准备；`staging-sync`/`auto-sync` 在 active 节点发起。
 
 ### 自动同步
 
@@ -166,8 +176,8 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 ## 已知边界
 
 - 应用无法控制外部启动的 DSH；待命端启动告警只是检测。因此计划内切换要求操作者确认 DSH 已停止。
-- 切换后新待命端的旧快照属于上一代次，会被归档并进行一次全量基线同步。
-- 待命端 DSH 数据里的会话路径按映射改写；活动数据与快照处于各自路径空间，不能直接复用为对方的增量基线。
+- 角色切换后的缓存复用依赖完整的工作区映射与会话对齐计划。映射缺失、目标目录不存在或缓存不属于同一关系时，会自动回退为正常增量/全量同步；刷新仍可能按原有规则被映射阻断。
+- 待命端活动 DSH 数据里的会话路径仍按映射改写；缓存副本由 `realignStagingCacheForRoleSwitch` 按同一映射转换到新 active 路径空间后再复用，未对齐或转换失败的部分会由普通 diff 替换。
 - DSH 客户端多产物交付区域在重建/切换会话后显示不完整的问题仍未由本应用解决，详见 [实现细节](IMPLEMENTATION.md)。
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)

@@ -38,7 +38,7 @@ if ($nodeVersion -lt [version]::new(22, 15, 0)) {
   throw "需要 Node.js 22.15 或更新版本；当前是 $versionText。"
 }
 
-$arguments = '"' + $launcher + '"'
+$arguments = '"' + $launcher + '" --pair'
 if (-not [string]::IsNullOrWhiteSpace($StateDir)) {
   $resolvedState = [System.IO.Path]::GetFullPath($StateDir)
   $arguments += ' --state-dir "' + $resolvedState + '"'
@@ -58,7 +58,7 @@ function Save-DshWarmStandbyShortcut {
   $shortcut.TargetPath = $NodePath
   $shortcut.Arguments = $ShortcutArguments
   $shortcut.WorkingDirectory = $repo
-  $shortcut.Description = 'DSH 独立暖备：首次配对或启动本机节点'
+  $shortcut.Description = 'DSH 独立暖备：未配对时进入配对向导，已有配对时直接启动控制台'
   $shortcut.IconLocation = "$NodePath,0"
   $shortcut.WindowStyle = 1
   $shortcut.Save()
@@ -90,5 +90,5 @@ Write-Output "启动器：$launcher"
 if (-not [string]::IsNullOrWhiteSpace($StateDir)) {
   Write-Output "状态目录：$resolvedState"
 }
-Write-Output '已配对节点直接双击快捷方式启动控制台；配对向导与配对前目录配置界面默认隐藏。'
-Write-Output '如需手动配对，请显式使用 --pair 与全新的 --state-dir；已有关系不能直接覆盖，需先停止两端 DSH 并保留旧状态。'
+Write-Output '双击快捷方式时会自动区分状态：没有配对配置就进入配对向导，已有配对配置就直接启动本机控制台。'
+Write-Output '快捷方式不会覆盖已有关系；如需重新配对，请停止两端 DSH，保留旧状态或使用全新的 --state-dir。'

@@ -107,11 +107,12 @@ async function createAlias(source, destination) {
 }
 
 export class StagingReceiver {
-  constructor({ stateDir, stagingDir = null, batchesDir = null }) {
+  constructor({ stateDir, stagingDir = null, batchesDir = null, roleSwitchReusable = false }) {
     this.stateDir = path.resolve(stateDir)
     this.stagingDir = path.resolve(stagingDir ?? path.join(this.stateDir, 'staging'))
     this.stateFile = path.join(this.stateDir, 'staging-state.json')
     this.batchesDir = batchesDir ? path.resolve(batchesDir) : path.join(this.stateDir, 'staging-batches')
+    this.roleSwitchReusable = roleSwitchReusable === true
     this.batchCache = new Map()
   }
 
@@ -269,8 +270,9 @@ export class StagingReceiver {
     if ((payload.baseUpdatedAt ?? null) !== currentBase) {
       throw new ReceiverError('staging_base_changed', '目标暂存基线已变化，请刷新后重试。')
     }
-    if (state && (state.source?.dshHome !== sourceManifest.dsh.home
-      || state.source?.profile !== sourceManifest.dsh.profile)) {
+    if (state && state.roleSwitchReusable !== true
+      && (state.source?.dshHome !== sourceManifest.dsh.home
+        || state.source?.profile !== sourceManifest.dsh.profile)) {
       throw new ReceiverError('staging_source_mismatch', '目标暂存来自另一个 DSH 数据目录或 profile。')
     }
 
@@ -448,6 +450,7 @@ export class StagingReceiver {
       aliasesAdd,
       aliasesRemove,
       relationship: payload.relationship ?? null,
+      roleSwitchReusable: this.roleSwitchReusable || state?.roleSwitchReusable === true,
     }
     await mkdir(path.join(batchDir, 'files'), { recursive: true })
     await writeFile(path.join(batchDir, 'batch.json'), JSON.stringify(batch), 'utf8')
@@ -519,17 +522,33 @@ export class StagingReceiver {
       || typeof header.upload !== 'string' || !Number.isInteger(header.offset) || header.offset < 0) {
       throw new ReceiverError('invalid_chunk_packet', '上传分块头字段无效。')
     }
-    const batch = await this.loadBatch(header.batchId)
-    const upload = batch.uploads.find(item => item.key === header.upload)
-    if (!upload) throw new ReceiverError('invalid_chunk_packet', '上传分块引用了不存在的上传项。')
-    const data = buffer.subarray(4 + headerLength)
-    if (header.offset + data.length > upload.uploadBytes) {
+    return this.writeChunk({
+      batchId: header.batchId,
+      upload: header.upload,
+      offset: header.offset,
+      data: buffer.subarray(4 + headerLength),
+    })
+  }
+
+  /**
+   * Append one chunk to an already-declared batch upload. This is shared by
+   * the encrypted link and the active node's local mirror so both paths run
+   * the same size, offset and digest validation.
+   */
+  async writeChunk({ batchId, upload, offset, data }) {
+    if (typeof upload !== 'string' || !upload || !Number.isInteger(offset) || offset < 0 || !Buffer.isBuffer(data)) {
+      throw new ReceiverError('invalid_chunk_packet', '上传分块数据无效。')
+    }
+    const batch = await this.loadBatch(batchId)
+    const uploadItem = batch.uploads.find(item => item.key === upload)
+    if (!uploadItem) throw new ReceiverError('invalid_chunk_packet', '上传分块引用了不存在的上传项。')
+    if (offset + data.length > uploadItem.uploadBytes) {
       throw new ReceiverError('chunk_out_of_range', '上传分块超出声明大小。')
     }
-    const partPath = this.partPath(header.batchId, upload)
+    const partPath = this.partPath(batchId, uploadItem)
     const existing = await statOrNull(partPath)
     const currentSize = existing?.size ?? 0
-    if (header.offset !== currentSize) {
+    if (offset !== currentSize) {
       throw new ReceiverError('chunk_offset_mismatch', '上传分块偏移与目标暂存临时文件不一致。')
     }
     if (data.length > 0) await appendFile(partPath, data)
@@ -537,8 +556,8 @@ export class StagingReceiver {
     return {
       ok: true,
       protocol: LINK_PROTOCOL_VERSION,
-      upload: header.upload,
-      offset: header.offset,
+      upload,
+      offset,
       received: data.length,
       size: currentSize + data.length,
     }
@@ -720,6 +739,7 @@ export class StagingReceiver {
       role: 'standby-target',
       updatedAt: new Date().toISOString(),
       relationship: batch.relationship ?? null,
+      roleSwitchReusable: batch.roleSwitchReusable === true,
       source: {
         dshHome: sourceManifest.dsh.home,
         profile: sourceManifest.dsh.profile,

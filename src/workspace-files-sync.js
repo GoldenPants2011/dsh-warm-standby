@@ -409,10 +409,11 @@ export async function writeWorkspaceFilesSelection(stateDir, selection) {
 
 /** Receiver-side content-addressed workspace file staging with hash verification. */
 export class WorkspaceFilesStagingStore {
-  constructor({ stateDir, rootDir = null }) {
+  constructor({ stateDir, rootDir = null, roleSwitchReusable = false }) {
     if (!stateDir) throw new Error('stateDir is required')
     this.stateDir = path.resolve(stateDir)
     this.paths = workspaceFilesPaths(stateDir, rootDir)
+    this.roleSwitchReusable = roleSwitchReusable === true
     this._activePlan = null
   }
 
@@ -612,10 +613,12 @@ export class WorkspaceFilesStagingStore {
     }
     const objectBytes = [...validated.digests.entries()]
       .reduce((sum, [, size]) => sum + size, 0)
+    const previousState = await readWorkspaceFilesStagingState(this.stateDir).catch(() => null)
     const state = {
       schema: WORKSPACE_FILES_STAGING_SCHEMA,
       updatedAt: new Date().toISOString(),
       relationship: plan.relationship ?? null,
+      roleSwitchReusable: this.roleSwitchReusable || previousState?.roleSwitchReusable === true,
       manifest: plan.manifest,
       summary: {
         workspaceCount: plan.manifest.workspaces.length,

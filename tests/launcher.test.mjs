@@ -73,6 +73,7 @@ test('one-click launcher help documents the first-run and normal-start behavior'
   assert.match(help.output, /--pair\b/)
   assert.match(help.output, /--pair-existing/)
   assert.match(help.output, /install-desktop-entry\.ps1/)
+  assert.match(help.output, /快捷方式默认带 --pair/)
 })
 
 test('launcher keeps the pairing and pre-pair configuration UI hidden unless --pair is explicit', async t => {
@@ -117,6 +118,7 @@ test('desktop shortcut installer creates a shortcut pointing at Node and the lau
   const shortcut = JSON.parse(read.output.trim())
   assert.equal(path.resolve(shortcut.TargetPath).toLowerCase(), path.resolve(process.execPath).toLowerCase())
   assert.ok(shortcut.Arguments.includes(launcherPath))
+  assert.ok(shortcut.Arguments.includes('--pair'))
   assert.ok(shortcut.Arguments.includes('--state-dir'))
   assert.ok(shortcut.Arguments.includes(path.resolve(stateDir)))
   assert.equal(path.resolve(shortcut.WorkingDirectory).toLowerCase(), path.resolve(projectRoot).toLowerCase())
