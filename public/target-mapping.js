@@ -9,6 +9,7 @@ const state = {
   draft: {},
   excluded: new Set(),
   workspacePreview: null,
+  flowGates: null,
 }
 
 const MODE_LABELS = {
@@ -154,6 +155,7 @@ async function loadMapping() {
     }
     state.data = payload.pathMapping
     state.workspacePreview = payload.workspacePreview ?? null
+    state.flowGates = payload.flowGates ?? null
     fillDraft(state.data?.workspaces)
     state.notice = null
   } catch (error) {
@@ -193,6 +195,7 @@ async function saveMapping() {
     }
     state.data = payload.pathMapping
     state.workspacePreview = payload.workspacePreview ?? null
+    state.flowGates = payload.flowGates ?? state.flowGates
     fillDraft(state.data?.workspaces)
     state.notice = state.workspacePreview?.ok
       ? `路径映射已保存到 path-mapping.json；workspace.json 映射预览已就绪（${state.workspacePreview.summary?.mappedWorkspaces ?? 0}/${state.workspacePreview.summary?.totalWorkspaces ?? 0}${state.workspacePreview.summary?.excludedWorkspaces ? `，已排除 ${state.workspacePreview.summary.excludedWorkspaces}` : ''}）`
@@ -237,8 +240,16 @@ function renderHeader() {
       'div',
       { className: 'header-actions' },
       badge(
-        state.error ? '配置读取失败' : state.saving ? '正在保存' : '本机配置可编辑',
-        state.error ? 'error' : state.saving ? 'neutral' : 'success',
+        state.error
+          ? '配置读取失败'
+          : state.flowGates?.actions?.mappingEdit?.locked === true
+            ? '流程阶段锁定'
+            : state.saving ? '正在保存' : '本机配置可编辑',
+        state.error
+          ? 'error'
+          : state.flowGates?.actions?.mappingEdit?.locked === true
+            ? 'warn'
+            : state.saving ? 'neutral' : 'success',
       ),
       h(
         'button',
@@ -252,6 +263,8 @@ function renderHeader() {
 function renderMappingCard(data) {
   const summary = data.summary ?? {}
   const duplicateTitles = duplicateWorkspaceTitles(data.workspaces ?? [])
+  const mappingLock = state.flowGates?.actions?.mappingEdit ?? null
+  const mappingLocked = mappingLock?.locked === true
   const badges = []
   if (data.error) badges.push(badge('配置文件不可用', 'error'))
   else if (data.configExists) badges.push(badge('配置文件已保存', 'success'))
@@ -333,6 +346,7 @@ function renderMappingCard(data) {
         'aria-label': `${item.title} 是否纳入热备映射`,
       })
       includeCheckbox.checked = !isExcluded
+      includeCheckbox.disabled = mappingLocked
       includeCheckbox.addEventListener('change', event => {
         const next = new Set(state.excluded)
         if (event.target.checked) next.delete(item.workspaceId)
@@ -348,7 +362,7 @@ function renderMappingCard(data) {
         autocomplete: 'off',
         spellcheck: 'false',
         'aria-label': `${item.title} 的本机目标路径`,
-        disabled: isExcluded,
+        disabled: isExcluded || mappingLocked,
       })
       input.value = draftValue
       input.addEventListener('input', event => {
@@ -422,8 +436,10 @@ function renderMappingCard(data) {
         className: 'btn btn-primary',
         type: 'button',
         onClick: saveMapping,
-        disabled: state.saving || state.loading || !data.workspaces?.length || includedCount <= 0,
-        title: '保存全部工作区的目标路径与纳入/排除选择到 path-mapping.json；只改接收端配置，不写活动 DSH 数据。',
+        disabled: state.saving || state.loading || !data.workspaces?.length || includedCount <= 0 || mappingLocked,
+        title: mappingLocked
+          ? (mappingLock.message ?? '目标端已进入写入或所有权翻转阶段，不能修改路径映射。')
+          : '保存全部工作区的目标路径与纳入/排除选择到 path-mapping.json；只改接收端配置，不写活动 DSH 数据。',
       },
       state.saving ? '正在保存…' : '保存映射',
     ),
@@ -499,6 +515,19 @@ function render() {
       { className: 'alert', role: 'status' },
       h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '✓'),
       h('div', { className: 'alert-body' }, h('strong', null, state.notice)),
+    ))
+  }
+  if (state.flowGates?.actions?.mappingEdit?.locked === true) {
+    main.append(h(
+      'div',
+      { className: 'alert alert-warn', role: 'status' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h(
+        'div',
+        { className: 'alert-body' },
+        h('strong', null, '阶段锁已启用：路径映射当前只读'),
+        h('p', null, state.flowGates.actions.mappingEdit.message ?? '目标端已进入写入或所有权翻转阶段，不能修改路径映射。'),
+      ),
     ))
   }
   if (!state.data && state.loading) {

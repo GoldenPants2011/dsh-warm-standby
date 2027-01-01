@@ -91,7 +91,6 @@ const stateDir = path.resolve(
   values['state-dir'] ?? process.env.DSH_STANDBY_STATE_DIR ?? resolveStateDir(),
 )
 const stagingDir = values['staging-dir'] ? path.resolve(values['staging-dir']) : null
-const effectiveStagingDir = stagingDir ?? path.join(stateDir, 'staging')
 let standbyPaths
 try {
   standbyPaths = resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
@@ -99,6 +98,7 @@ try {
   console.error(`热备目录配置不可用：${error.message}`)
   process.exit(2)
 }
+const effectiveStagingDir = standbyPaths.effective.stagingDir
 const linkKeyFile = path.resolve(
   values['link-key-file'] ?? process.env.DSH_STANDBY_LINK_KEY_FILE ?? path.join(stateDir, 'link-key.txt'),
 )

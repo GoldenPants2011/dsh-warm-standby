@@ -1358,6 +1358,7 @@ function renderStatusCard(data) {
 
 function renderPathMappingCard(data) {
   const mapping = data.pathMapping
+  const mappingLock = targetStageActionLock('mappingEdit')
   const summary = mapping?.summary ?? {}
   const duplicateTitles = duplicateWorkspaceTitles(mapping?.workspaces ?? [])
   const badges = []
@@ -1436,7 +1437,10 @@ function renderPathMappingCard(data) {
       {
         className: 'btn btn-primary',
         type: 'button',
-        title: '打开路径映射配置页，按工作区分别设置本机目标路径与排除项；保存后需重新运行源端激活预检。',
+        disabled: mappingLock?.locked === true,
+        title: mappingLock?.locked
+          ? mappingLock.message
+          : '打开路径映射配置页，按工作区分别设置本机目标路径与排除项；保存后需重新运行源端激活预检。',
         onClick: () => window.location.assign('/mapping'),
       },
       '编辑路径映射',
@@ -1467,6 +1471,7 @@ function renderSessionAlignmentCard(data) {
   const alignment = data.sessionAlignment
   const preview = data.sessionPreview ?? {}
   const job = preview.job
+  const previewLock = targetStageActionLock('sessionPreview')
   const summary = alignment?.summary
   const planError = preview.planError
   const runningJob = job?.state === 'running'
@@ -1581,7 +1586,7 @@ function renderSessionAlignmentCard(data) {
       `最近一次已完成预览：${fmtTime(preview.lastReport.generatedAt)} · ${numberFormatter.format(stats.completedSessions ?? 0)} 个会话 · 改写 ${numberFormatter.format(stats.changedSessions ?? 0)} 个 · 分组移动 ${numberFormatter.format(stats.groupMovedSessions ?? 0)} 个 · 跳过 ${numberFormatter.format(stats.skippedSessions ?? 0)} 个。`,
     ))
   }
-  const canStart = Boolean(alignment?.ok) && !runningJob && !state.startingPreview
+  const canStart = Boolean(alignment?.ok) && !runningJob && !state.startingPreview && previewLock?.locked !== true
   body.push(h(
     'div',
     { className: 'manifest-actions' },
@@ -1592,7 +1597,9 @@ function renderSessionAlignmentCard(data) {
         type: 'button',
         onClick: startSessionPreview,
         disabled: !canStart,
-        title: !alignment?.ok ? '先解决会话对齐阻断项' : runningJob ? '预览任务正在运行' : undefined,
+        title: previewLock?.locked
+          ? previewLock.message
+          : !alignment?.ok ? '先解决会话对齐阻断项' : runningJob ? '预览任务正在运行' : undefined,
       },
       state.startingPreview ? '正在启动…' : runningJob ? '正在生成预览…' : '生成会话改写预览',
     ),
@@ -1617,6 +1624,7 @@ function renderProfileCard(data) {
   const staged = data.profileStaging
   const installation = data.profileInstallation
   const sameInstalled = Boolean(staged && installation && installation.bundleId === staged.bundleId)
+  const profileLock = targetStageActionLock('profileInstall')
   const badges = []
   if (!staged) badges.push(badge('尚无暂存 Profile', 'neutral'))
   else badges.push(badge('Profile 已暂存', 'success'))
@@ -1638,7 +1646,7 @@ function renderProfileCard(data) {
   } else {
     body.push(h('div', { className: 'empty' }, '目标端还没有暂存的 Profile；请在源端点击“同步 Profile 插件”。'))
   }
-  const disabled = state.installingProfile || !staged || sameInstalled
+  const disabled = state.installingProfile || !staged || sameInstalled || profileLock?.locked === true
   body.push(h(
     'div',
     { className: 'manifest-actions' },
@@ -1649,7 +1657,9 @@ function renderProfileCard(data) {
         type: 'button',
         onClick: installProfile,
         disabled,
-        title: !staged ? '尚无暂存 Profile' : sameInstalled ? '当前暂存 Profile 已安装' : '需要目标 DSH 已停止',
+        title: profileLock?.locked
+          ? profileLock.message
+          : !staged ? '尚无暂存 Profile' : sameInstalled ? '当前暂存 Profile 已安装' : '需要目标 DSH 已停止',
       },
       state.installingProfile ? '正在备份并安装…' : sameInstalled ? '暂存 Profile 已安装' : '备份并安装暂存 Profile',
     ),
@@ -1678,6 +1688,7 @@ function renderProfileCard(data) {
 
 function renderActivationBackupCard(data) {
   const backup = data.activationBackup
+  const backupLock = targetStageActionLock('activationBackup')
   const badges = []
   badges.push(backup ? badge('已有激活前备份', 'success') : badge('尚无激活前备份', 'warn'))
   const body = []
@@ -1702,8 +1713,10 @@ function renderActivationBackupCard(data) {
         className: 'btn btn-primary',
         type: 'button',
         onClick: createActivationBackupFromUi,
-        disabled: state.backingUpActivation,
-        title: '在目标 DSH 停止时创建激活前备份；只读复制目标活动数据到备份，不写活动 DSH。',
+        disabled: state.backingUpActivation || backupLock?.locked === true,
+        title: backupLock?.locked
+          ? backupLock.message
+          : '在目标 DSH 停止时创建激活前备份；只读复制目标活动数据到备份，不写活动 DSH。',
       },
       state.backingUpActivation ? '正在创建备份…' : '创建激活前备份',
     ),
@@ -1732,6 +1745,7 @@ function renderActivationBackupCard(data) {
 
 function renderWorkspaceApplyCard() {
   const plan = state.workspaceApplyPlan
+  const applyLock = targetStageActionLock('workspaceFilesApply')
   const badges = []
   if (state.workspaceApplyPlanLoading) badges.push(badge('计算中', 'neutral'))
   else if (plan) badges.push(badge(plan.ok ? '写入计划就绪' : '写入计划有阻断', plan.ok ? 'success' : 'error'))
@@ -1794,8 +1808,10 @@ function renderWorkspaceApplyCard() {
         className: 'btn btn-primary',
         type: 'button',
         onClick: applyWorkspaceFilesFromUi,
-        disabled: state.applyingWorkspaceFiles || state.workspaceApplyPlanLoading || !plan?.ok,
-        title: '把暂存工作区文件写入目标映射目录；仅建议在源端已写栅栏并停止写入后使用，本按钮不会改变角色。',
+        disabled: state.applyingWorkspaceFiles || state.workspaceApplyPlanLoading || !plan?.ok || applyLock?.locked === true,
+        title: applyLock?.locked
+          ? applyLock.message
+          : '把暂存工作区文件写入目标映射目录；仅建议在源端已写栅栏并停止写入后使用，本按钮不会改变角色。',
       },
       state.applyingWorkspaceFiles ? '正在写入目标工作区文件…' : '写入目标工作区文件（先备份覆盖项）',
     ),
@@ -1826,6 +1842,7 @@ function renderWorkspaceApplyCard() {
 
 function renderDshDataApplyCard(data) {
   const backup = data.activationBackup
+  const applyLock = targetStageActionLock('dshDataApply')
   const badges = []
   badges.push(backup ? badge('已有激活备份', 'success') : badge('缺少激活备份', 'warn'))
   if (data.profileInstallation) badges.push(badge('Profile 已安装', 'success'))
@@ -1850,8 +1867,10 @@ function renderDshDataApplyCard(data) {
         className: 'btn btn-primary',
         type: 'button',
         onClick: applyActivationDshDataFromUi,
-        disabled: state.applyingDshData || !backup,
-        title: !backup ? '请先创建激活前备份' : '会替换目标活动 DSH 数据',
+        disabled: state.applyingDshData || !backup || applyLock?.locked === true,
+        title: applyLock?.locked
+          ? applyLock.message
+          : !backup ? '请先创建激活前备份' : '会替换目标活动 DSH 数据',
       },
       state.applyingDshData ? '正在写入目标 DSH 数据…' : '写入目标 DSH 数据（会话/附件/workspace.json）',
     ),
@@ -1882,6 +1901,7 @@ function renderDshDataApplyCard(data) {
 
 function renderStorageCard(data) {
   const storage = data.storage
+  const storageLock = targetStageActionLock('storageConfig')
   const badges = [badge(`热备目录 ${storage?.entries?.length ?? 0} 个`, 'neutral')]
   const body = []
   if (storage?.entries?.length) {
@@ -1923,7 +1943,7 @@ function renderStorageCard(data) {
     { className: 'manifest-actions' },
     h(
       'button',
-      { className: 'btn btn-primary', type: 'button', onClick: saveStoragePaths, disabled: state.storageSaving, title: '保存目标端热备目录配置到 paths.json，重启接收端后生效；不会自动迁移已有数据。' },
+      { className: 'btn btn-primary', type: 'button', onClick: saveStoragePaths, disabled: state.storageSaving || storageLock?.locked === true, title: storageLock?.locked ? storageLock.message : '保存目标端热备目录配置到 paths.json，重启接收端后生效；不会自动迁移已有数据。' },
       state.storageSaving ? '正在保存…' : '保存热备目录配置',
     ),
     h('span', { className: 'muted small' }, '修改写入状态目录的 paths.json，重启接收端后生效；目录必须为绝对路径、不能相同或互相包含。已有数据不会自动迁移，请在进入热备流程前配置。'),
@@ -1987,6 +2007,38 @@ function targetFlowCurrentIndex(data) {
   if (data?.staging?.exists) return 3
   if (data) return 2
   return 0
+}
+
+function targetStageActionLock(action) {
+  return state.data?.flow?.gates?.actions?.[action] ?? null
+}
+
+function isTargetStageLocked(action) {
+  return targetStageActionLock(action)?.locked === true
+}
+
+function targetStageLockTitle(action, fallback) {
+  const lock = targetStageActionLock(action)
+  return lock?.locked ? (lock.message ?? fallback) : fallback
+}
+
+function renderTargetStageLockBanner() {
+  const gates = state.data?.flow?.gates
+  if (gates?.stage06Started !== true) return null
+  const message = gates.actions?.mappingEdit?.message
+    ?? gates.actions?.profileInstall?.message
+    ?? '目标端已进入写入或所有权翻转阶段，更早阶段的改动已锁定。'
+  return h(
+    'div',
+    { className: 'alert alert-warn', role: 'status' },
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+    h(
+      'div',
+      { className: 'alert-body' },
+      h('strong', null, '阶段锁已启用'),
+      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。`),
+    ),
+  )
 }
 
 function renderFlowChain(currentIndex) {
@@ -2145,11 +2197,13 @@ function render() {
     main.append(renderRoadmapCard())
   }
 
+  const lockBanner = renderTargetStageLockBanner()
   const shell = h(
     'div',
     { className: 'app-shell' },
     renderHeader(data),
     renderFlowChain(targetFlowCurrentIndex(data)),
+    ...(lockBanner ? [lockBanner] : []),
     renderProgressPanel(),
     data ? renderGlance(data) : null,
     main,

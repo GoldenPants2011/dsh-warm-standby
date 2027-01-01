@@ -7,6 +7,7 @@ import { readAutoSyncConfig } from './auto-sync.js'
 import { getActivityLogger } from './activity-log.js'
 import { deriveLinkKeys, LinkError, openLinkPayload, sealLinkPayload } from './link-crypto.js'
 import {
+  computeFlowActionLocks,
   computeFlowStageIndex,
   mirrorSourceRole,
   readTargetFlowArtifacts,
@@ -227,7 +228,14 @@ export function createReceiverServer({
             app: { name: APP_INFO.name, version: APP_INFO.version },
             receivedAt: new Date().toISOString(),
             staging: receiver.summary(stagingState),
-            flow: { index: flowIndex },
+            flow: {
+              index: flowIndex,
+              gates: computeFlowActionLocks({
+                sourceRole: sourceMirror,
+                targetRole,
+                applyRuns: artifacts.applyRuns,
+              }),
+            },
             roleState: roleStateSummary(targetRole),
             roleError,
             roleCheck,
@@ -243,12 +251,22 @@ export function createReceiverServer({
             guardStatus = typeof startupGuard.getStatus === 'function' ? startupGuard.getStatus() : null
           }
           await mirrorSourceRole(stateDir, statusPayload.sourceRole).catch(() => null)
+          let targetRole = null
+          try {
+            targetRole = await roleStore.ensure()
+          } catch {}
+          const artifacts = await readTargetFlowArtifacts(stateDir)
           payload = {
             ok: true,
             protocol: LINK_PROTOCOL_VERSION,
             receivedAt: new Date().toISOString(),
             startupGuard: guardStatus,
             autoSyncEnabled: (await readAutoSyncConfig(stateDir)).enabled,
+            flowGates: computeFlowActionLocks({
+              sourceRole: statusPayload.sourceRole ?? null,
+              targetRole,
+              applyRuns: artifacts.applyRuns,
+            }),
           }
         } else if (purpose === 'staging-state') {
           const requestPayload = parseJsonPayload(opened.plaintext)
@@ -291,6 +309,13 @@ export function createReceiverServer({
           if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
             throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动推送。')
           }
+          const artifacts = await readTargetFlowArtifacts(stateDir)
+          const previewLock = computeFlowActionLocks({
+            sourceRole: beginPayload.sourceRole ?? null,
+            targetRole,
+            applyRuns: artifacts.applyRuns,
+          }).actions.stagingSync
+          if (previewLock.locked) throw new ReceiverError(previewLock.code, previewLock.message)
           payload = await receiver.beginBatch(beginPayload)
           beginInbound('stage', 'stage-receive', {
             label: '接收源端暂存推送',
@@ -342,6 +367,13 @@ export function createReceiverServer({
               first?.message ?? '两端角色状态不允许写入目标 Profile 暂存。',
             )
           }
+          const artifacts = await readTargetFlowArtifacts(stateDir)
+          const profileLock = computeFlowActionLocks({
+            sourceRole: beginPayload.sourceRole ?? null,
+            targetRole,
+            applyRuns: artifacts.applyRuns,
+          }).actions.profileSync
+          if (profileLock.locked) throw new ReceiverError(profileLock.code, profileLock.message)
           payload = await profileStore.begin({
             syncId: beginPayload.syncId,
             inventory: beginPayload.inventory,
@@ -424,6 +456,13 @@ export function createReceiverServer({
           if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
             throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动工作区文件推送。')
           }
+          const artifacts = await readTargetFlowArtifacts(stateDir)
+          const workspaceLock = computeFlowActionLocks({
+            sourceRole: beginPayload.sourceRole ?? null,
+            targetRole,
+            applyRuns: artifacts.applyRuns,
+          }).actions.workspaceSync
+          if (workspaceLock.locked) throw new ReceiverError(workspaceLock.code, workspaceLock.message)
           payload = await workspaceFilesStore.begin({
             syncId: beginPayload.syncId,
             manifest: beginPayload.manifest,

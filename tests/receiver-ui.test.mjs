@@ -104,6 +104,10 @@ test('target UI status is loopback-only, read-only and exposes only a safe stagi
   assert.match(targetScript, /api\/target\/backups/)
   assert.match(targetScript, /清理选中备份/)
   assert.match(targetScript, /当前引用（受保护）/)
+  assert.match(targetScript, /阶段锁已启用/)
+  assert.match(targetScript, /function targetStageActionLock/)
+  assert.match(targetScript, /targetStageActionLock\('sessionPreview'\)/)
+  assert.match(targetScript, /targetStageActionLock\('profileInstall'\)/)
   const progress = await (await fetch(`${baseUrl}/api/target/progress`)).json()
   assert.equal(progress.ok, true)
   assert.ok(Array.isArray(progress.operations))
@@ -244,6 +248,8 @@ test('target UI path mapping API validates and persists the editable config file
   assert.match(mappingScript, /prefillTargetPath/)
   assert.match(mappingScript, /纳入热备映射/)
   assert.match(mappingScript, /excludedWorkspaceIds/)
+  assert.match(mappingScript, /流程阶段锁定/)
+  assert.match(mappingScript, /flowGates/)
 
   const saveResponse = await fetch(`${baseUrl}/api/target/path-mapping`, {
     method: 'PUT',
@@ -329,4 +335,44 @@ test('target UI path mapping API validates and persists the editable config file
   assert.equal(wrongMethod.status, 405)
   assert.equal(wrongMethod.headers.get('allow'), 'GET, PUT')
   assert.equal((await fetch(`${baseUrl}/api/target/path-mapping`, { method: 'DELETE' })).status, 405)
+})
+
+test('target UI locks earlier-stage mutations after a target write record exists', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-target-ui-lock-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'staging')
+  await mkdir(stateDir, { recursive: true })
+  await mkdir(stagingDir, { recursive: true })
+  const server = createReceiverUiServer({ stateDir, stagingDir, linkPort: 43170 })
+  const baseUrl = await listen(server)
+  t.after(() => new Promise(resolve => server.close(() => resolve())))
+
+  await writeFile(path.join(stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  const earlyActions = [
+    ['/api/target/session-alignment/preview', 'POST', {}],
+    ['/api/target/profile/install', 'POST', {}],
+    ['/api/target/activation/backup', 'POST', {}],
+    ['/api/target/path-mapping', 'PUT', { mappings: {} }],
+  ]
+  for (const [pathname, method, body] of earlyActions) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    assert.equal(response.status, 409, `${method} ${pathname}`)
+    assert.equal((await response.json()).error, 'stage_locked', `${method} ${pathname}`)
+  }
+
+  await writeFile(path.join(stateDir, 'activation-apply-run.json'), '{}', 'utf8')
+  for (const pathname of ['/api/target/workspace-files/apply', '/api/target/activation/apply']) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    })
+    assert.equal(response.status, 409, pathname)
+    assert.equal((await response.json()).error, 'stage_locked_after_dsh_apply', pathname)
+  }
 })

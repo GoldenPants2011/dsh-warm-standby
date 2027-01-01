@@ -475,3 +475,22 @@ test('target auto-sync switch gates automatic staging batches while manual sync 
   const manual = await syncToStaging({ currentManifest: changed, client })
   assert.equal(manual.synced, true)
 })
+
+test('target inbound staging sync rejects batches once a target write record exists', async t => {
+  const fixture = await createSourceFixture(t)
+  const receiverBaseUrl = await startReceiver(t, fixture)
+  const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
+  const manifest = await buildSourceManifest(fixture)
+  assert.equal(manifest.ready, true)
+  await mkdir(fixture.stateDir, { recursive: true })
+  await new RoleStateStore({ stateDir: fixture.stateDir, localRole: 'target' }).ensure()
+  await writeFile(path.join(fixture.stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  await assert.rejects(
+    () => syncToStaging({ currentManifest: manifest, client }),
+    error => {
+      assert.equal(error.code, 'stage_locked')
+      assert.match(error.message, /更早阶段的改动已锁定/)
+      return true
+    },
+  )
+})

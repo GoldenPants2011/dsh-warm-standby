@@ -23,12 +23,17 @@ import {
   PathMappingStore,
   PATH_MAPPING_SCHEMA,
 } from './path-mapping.js'
-import { computeFlowStageIndex, readSourceRoleMirror } from './flow-stage.js'
+import {
+  computeFlowActionLocks,
+  computeFlowStageIndex,
+  readSourceRoleMirror,
+} from './flow-stage.js'
 import { RoleStateStore, roleStateSummary } from './role-state.js'
 import { ActivationApplyError, applyActivationDshData } from './activation-apply.js'
 import { installStagedProfile, ProfileInstallError, readProfileInstallation } from './profile-install.js'
 import { readProfileStagingState } from './profile-sync.js'
 import { createSessionAlignmentPreviewController } from './session-alignment-preview.js'
+import { createOperationTracker } from './operation-progress.js'
 import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging-engine.js'
 import {
   describeStandbyPaths,
@@ -196,7 +201,12 @@ export function createReceiverUiServer({
   if (!stateDir) throw new Error('stateDir is required')
   const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
   const allowed = new Set(allowedHosts.map(host => host.toLowerCase()))
-  const receiver = new StagingReceiver({ stateDir, stagingDir })
+  const operations = typeof progress?.start === 'function' ? progress : createOperationTracker()
+  const receiver = new StagingReceiver({
+    stateDir,
+    stagingDir: paths.effective.stagingDir,
+    batchesDir: paths.effective.stagingBatchesDir,
+  })
   const roleStore = roleStateStore ?? new RoleStateStore({ stateDir, localRole: 'target' })
   const mappingStore = pathMappingStore ?? new PathMappingStore({ stateDir })
   const mappingView = state => loadPathMappingView({ store: mappingStore, stagingState: state })
@@ -205,8 +215,21 @@ export function createReceiverUiServer({
     stateDir,
     loadMappingView: mappingView,
     previewRoot: paths.effective.activationPreviewDir,
+    progress: operations,
   })
   const activityLog = getActivityLogger({ stateDir, app: 'target', logsDir: paths.effective.logsDir })
+  const readTargetFlowGates = async () => {
+    let targetRole = null
+    try {
+      targetRole = await roleStore.ensure()
+    } catch {}
+    const sourceRole = await readSourceRoleMirror(stateDir)
+    const applyRuns = {
+      workspaceFiles: await fileExists(path.join(stateDir, 'workspace-files-apply-run.json')),
+      activation: await fileExists(path.join(stateDir, 'activation-apply-run.json')),
+    }
+    return computeFlowActionLocks({ sourceRole, targetRole, applyRuns })
+  }
   let lastPanelSignature = null
   const workspacePreviewFor = async (state, view) => {
     if (!state) {
@@ -309,7 +332,7 @@ export function createReceiverUiServer({
       if (url.pathname === '/api/target/progress') {
         sendJson(response, 200, {
           ok: true,
-          operations: typeof progress?.list === 'function' ? progress.list() : [],
+          operations: operations.list(),
           serverTime: new Date().toISOString(),
         })
         return
@@ -348,6 +371,12 @@ export function createReceiverUiServer({
           sendJson(response, 400, { error: 'backup_cleanup_targets_invalid', message: '备份清理请求需要 JSON 对象。' })
           return
         }
+        const operation = operations.start('target-backup-cleanup', {
+          label: '清理目标端旧备份',
+          message: '核对引用并删除已确认的旧备份',
+          unit: 'files',
+          total: null,
+        })
         try {
           const result = await cleanupTargetBackups({
             stateDir,
@@ -361,8 +390,17 @@ export function createReceiverUiServer({
             freedFiles: result.freedFiles,
             archivedReferencesAcknowledged: result.archivedReferencesAcknowledged === true,
           })
+          operation.complete({
+            message: '旧备份清理完成',
+            result: {
+              deleted: result.deleted.length,
+              freedBytes: result.freedBytes,
+              freedFiles: result.freedFiles,
+            },
+          })
           sendJson(response, 200, { ok: true, ...result })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof BackupCleanupError) {
             const clientError = [
               'backup_cleanup_confirmation_required',
@@ -508,6 +546,11 @@ export function createReceiverUiServer({
             activationBackup: Boolean(activationBackup),
             applyRuns: payload.applyRuns,
           }),
+          gates: computeFlowActionLocks({
+            sourceRole: mirroredSourceRole,
+            targetRole: roleState,
+            applyRuns: payload.applyRuns,
+          }),
         }
         payload.storage = describeStandbyPaths(paths)
         const panelSignature = JSON.stringify({
@@ -566,6 +609,11 @@ export function createReceiverUiServer({
           })
           return
         }
+        const previewStageLock = (await readTargetFlowGates()).actions.sessionPreview
+        if (previewStageLock?.locked) {
+          sendJson(response, 409, { error: previewStageLock.code, message: previewStageLock.message })
+          return
+        }
         const state = await receiver.readState()
         const view = await mappingView(state)
         const result = await sessionPreview.start({ stagingState: state, mappingView: view })
@@ -619,6 +667,11 @@ export function createReceiverUiServer({
           sendJson(response, 400, { error: 'invalid_json', message: 'Profile 安装请求不是有效 JSON 对象。' })
           return
         }
+        const profileStageLock = (await readTargetFlowGates()).actions.profileInstall
+        if (profileStageLock?.locked) {
+          sendJson(response, 409, { error: profileStageLock.code, message: profileStageLock.message })
+          return
+        }
         if (!dshHome) {
           sendJson(response, 409, {
             error: 'target_dsh_home_unconfigured',
@@ -626,6 +679,12 @@ export function createReceiverUiServer({
           })
           return
         }
+        const operation = operations.start('target-profile-install', {
+          label: '备份并安装暂存 Profile',
+          message: '备份现有 Profile 并安装暂存插件与依赖',
+          unit: 'files',
+          total: null,
+        })
         let record
         try {
           record = await installStagedProfile({
@@ -635,6 +694,7 @@ export function createReceiverUiServer({
             backupRoot: paths.effective.activationBackupsDir,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ProfileInstallError) {
             await activityLog.action('profile.install_blocked', '安装暂存 Profile 被拒绝或失败', {
               code: error.code,
@@ -653,6 +713,15 @@ export function createReceiverUiServer({
           files: record.summary.files,
           totalBytes: record.summary.totalBytes,
           backup: record.backup.name,
+        })
+        operation.complete({
+          message: '暂存 Profile 已安装',
+          result: {
+            bundles: record.summary.bundles,
+            files: record.summary.files,
+            totalBytes: record.summary.totalBytes,
+            backup: record.backup.name,
+          },
         })
         sendJson(response, 200, { ok: true, installation: record })
         return
@@ -675,6 +744,11 @@ export function createReceiverUiServer({
           sendJson(response, 400, { error: 'invalid_json', message: '激活前备份请求不是有效 JSON 对象。' })
           return
         }
+        const backupStageLock = (await readTargetFlowGates()).actions.activationBackup
+        if (backupStageLock?.locked) {
+          sendJson(response, 409, { error: backupStageLock.code, message: backupStageLock.message })
+          return
+        }
         if (!dshHome) {
           sendJson(response, 409, {
             error: 'target_dsh_home_unconfigured',
@@ -682,6 +756,12 @@ export function createReceiverUiServer({
           })
           return
         }
+        const operation = operations.start('target-activation-backup', {
+          label: '创建激活前备份',
+          message: '备份目标活动 DSH 数据与 Profile',
+          unit: 'files',
+          total: null,
+        })
         let installation = null
         try {
           installation = await readProfileInstallation(stateDir)
@@ -695,6 +775,7 @@ export function createReceiverUiServer({
             backupsRoot: paths.effective.activationBackupsDir,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ActivationBackupError) {
             await activityLog.action('activation.backup_blocked', '创建激活前备份被拒绝或失败', {
               code: error.code,
@@ -712,6 +793,14 @@ export function createReceiverUiServer({
           sessions: record.summary.sessions,
           attachments: record.summary.attachments,
           profileFiles: record.summary.profile.files,
+        })
+        operation.complete({
+          message: '激活前备份已创建',
+          result: {
+            backupName: record.backupName,
+            totalFiles: record.summary.totalFiles,
+            totalBytes: record.summary.totalBytes,
+          },
         })
         sendJson(response, 200, { ok: true, backup: record })
         return
@@ -738,6 +827,11 @@ export function createReceiverUiServer({
           })
           return
         }
+        const dshApplyStageLock = (await readTargetFlowGates()).actions.dshDataApply
+        if (dshApplyStageLock?.locked) {
+          sendJson(response, 409, { error: dshApplyStageLock.code, message: dshApplyStageLock.message })
+          return
+        }
         if (!dshHome) {
           sendJson(response, 409, { error: 'target_dsh_home_unconfigured', message: '接收端未配置目标活动 DSH 数据目录。' })
           return
@@ -747,6 +841,12 @@ export function createReceiverUiServer({
           sendJson(response, 409, { error: 'role_state_blocked', message: '目标端当前不是待命角色，拒绝应用目标 DSH 数据。' })
           return
         }
+        const operation = operations.start('target-activation-apply', {
+          label: '写入目标 DSH 数据（目标端界面）',
+          message: '校验新数据并切换目标活动会话、附件与 workspace.json',
+          unit: 'steps',
+          total: null,
+        })
         const state = await receiver.readState()
         const view = await mappingView(state)
         let record
@@ -760,6 +860,7 @@ export function createReceiverUiServer({
             confirm: true,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ActivationApplyError) {
             await activityLog.action('activation.apply_blocked', '应用目标 DSH 数据被拒绝或失败', {
               code: error.code,
@@ -781,6 +882,15 @@ export function createReceiverUiServer({
           sessionsSkipped: record.sessionsSkipped,
           workspaces: record.workspaces,
           backupName: record.backupName,
+        })
+        operation.complete({
+          message: '目标 DSH 数据已写入',
+          result: {
+            runId: record.runId,
+            sessions: record.sessions,
+            sessionsSkipped: record.sessionsSkipped,
+            workspaces: record.workspaces,
+          },
         })
         sendJson(response, 200, { ok: true, result: record })
         return
@@ -810,6 +920,11 @@ export function createReceiverUiServer({
           })
           return
         }
+        const workspaceApplyStageLock = (await readTargetFlowGates()).actions.workspaceFilesApply
+        if (workspaceApplyStageLock?.locked) {
+          sendJson(response, 409, { error: workspaceApplyStageLock.code, message: workspaceApplyStageLock.message })
+          return
+        }
         const role = await roleStore.ensure()
         if (role.state !== 'standby') {
           sendJson(response, 409, {
@@ -818,6 +933,12 @@ export function createReceiverUiServer({
           })
           return
         }
+        const operation = operations.start('target-workspace-files-apply', {
+          label: '写入目标工作区文件（目标端界面）',
+          message: '备份将被覆盖的文件并写入目标工作区',
+          unit: 'files',
+          total: null,
+        })
         const state = await receiver.readState()
         const view = await mappingView(state)
         let record
@@ -830,6 +951,7 @@ export function createReceiverUiServer({
             confirm: true,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof WorkspaceFilesApplyError) {
             await activityLog.action('workspace_files.apply_blocked', '应用工作区文件被拒绝或失败', {
               code: error.code,
@@ -853,6 +975,15 @@ export function createReceiverUiServer({
           bytesWritten: record.bytesWritten,
           backupName: record.backupName,
         })
+        operation.complete({
+          message: '目标工作区文件已写入',
+          result: {
+            addedFiles: record.addedFiles,
+            overwrittenFiles: record.overwrittenFiles,
+            unchangedFiles: record.unchangedFiles,
+            bytesWritten: record.bytesWritten,
+          },
+        })
         sendJson(response, 200, { ok: true, result: record })
         return
       }
@@ -874,6 +1005,12 @@ export function createReceiverUiServer({
           sendJson(response, 400, { error: 'invalid_json', message: '目标工作区文件写入计划请求不是有效 JSON 对象。' })
           return
         }
+        const operation = operations.start('target-workspace-files-plan', {
+          label: '计算目标工作区文件写入计划（只读）',
+          message: '比较暂存清单与目标映射目录',
+          unit: 'files',
+          total: null,
+        })
         const state = await receiver.readState()
         const view = await mappingView(state)
         let plan
@@ -884,6 +1021,7 @@ export function createReceiverUiServer({
             objectsRoot: path.join(paths.effective.workspaceFilesStagingDir, 'objects'),
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof WorkspaceFilesApplyError) {
             await activityLog.action('workspace_files.apply_plan_blocked', '计算目标工作区文件写入计划失败', {
               code: error.code,
@@ -905,6 +1043,15 @@ export function createReceiverUiServer({
           unchangedFiles: plan.summary.unchanged.files,
           missingObjects: plan.summary.missingObjects,
           blockerCount: plan.blockers.length,
+        })
+        operation.complete({
+          message: plan.ok ? '写入计划已就绪' : '写入计划存在阻断项',
+          result: {
+            workspaces: plan.summary.workspaces,
+            files: plan.summary.files,
+            blockers: plan.blockers.length,
+            missingObjects: plan.summary.missingObjects,
+          },
         })
         sendJson(response, 200, { ok: true, plan })
         return
@@ -933,6 +1080,11 @@ export function createReceiverUiServer({
           sendJson(response, 400, { error: 'invalid_storage_paths_request', message: '热备目录配置请求需要 paths 对象。' })
           return
         }
+        const storageStageLock = (await readTargetFlowGates()).actions.storageConfig
+        if (storageStageLock?.locked) {
+          sendJson(response, 409, { error: storageStageLock.code, message: storageStageLock.message })
+          return
+        }
         let resolved
         try {
           resolved = await saveStandbyPathsConfig({ stateDir, side: 'target', updates: body.paths })
@@ -959,6 +1111,7 @@ export function createReceiverUiServer({
             status: 'ok',
             pathMapping: view,
             workspacePreview: await workspacePreviewFor(state, view),
+            flowGates: await readTargetFlowGates(),
           })
           return
         }
@@ -985,6 +1138,11 @@ export function createReceiverUiServer({
             error: 'invalid_path_mapping_request',
             message: '路径映射请求需要 mappings 对象。',
           })
+          return
+        }
+        const mappingStageLock = (await readTargetFlowGates()).actions.mappingEdit
+        if (mappingStageLock?.locked) {
+          sendJson(response, 409, { error: mappingStageLock.code, message: mappingStageLock.message })
           return
         }
 
@@ -1074,6 +1232,7 @@ export function createReceiverUiServer({
           saved: true,
           pathMapping: view,
           workspacePreview,
+          flowGates: await readTargetFlowGates(),
         })
         return
       }

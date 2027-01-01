@@ -28,6 +28,7 @@ import { createOperationTracker } from './operation-progress.js'
 import { createDshSessionActivityDetector } from './dsh-session-activity.js'
 import { assessCredentialSync, inspectCredentials } from './credentials.js'
 import { detectEnvironment } from './environment.js'
+import { computeFlowActionLocks } from './flow-stage.js'
 import { compareManifestToBaseline } from './incremental.js'
 import { LinkError } from './link-crypto.js'
 import { createLinkClientFromFile } from './link-client.js'
@@ -263,6 +264,31 @@ export function createStandbyServer({
     || activationPrepareInFlight || activationRunInFlight,
   )
 
+  const readStageActionLock = async action => {
+    let localRole = null
+    try {
+      localRole = await roleStore.ensure()
+    } catch {}
+    const localRoleSummary = localRole ? roleStateSummary(localRole) : null
+    if (localRole?.state === 'fenced') {
+      return computeFlowActionLocks({ sourceRole: localRoleSummary }).actions?.[action] ?? null
+    }
+    const config = peerConfig()
+    if (!config.configured) return null
+    let client
+    try {
+      client = await createPeerClient(config, { timeoutMs: 6000 })
+    } catch {
+      return null
+    }
+    try {
+      const ping = await client.ping({ sourceRole: localRoleSummary })
+      return ping.flow?.gates?.actions?.[action] ?? null
+    } catch {
+      return null
+    }
+  }
+
   const performAutoSync = async ({ parts = [], reason = 'idle' } = {}) => {
     const config = peerConfig()
     if (!config.configured) {
@@ -273,6 +299,10 @@ export function createStandbyServer({
       throw new AutoSyncError('role_state_not_active', '本机当前不是活动写者（已写栅栏），不能同步到目标暂存。')
     }
     const sourceRole = roleStateSummary(localRole)
+    const stageLock = await readStageActionLock('autoSync')
+    if (stageLock?.locked) {
+      throw new AutoSyncError(stageLock.code ?? 'stage_locked', stageLock.message ?? '目标端已进入写入或所有权翻转阶段，自动同步已暂停。')
+    }
     const operation = operations.start('auto-sync', {
       label: reason === 'manual' ? '手动触发自动同步' : '自动同步增量到目标暂存',
       message: '生成源端清单（会话/附件/工作区）',
@@ -537,6 +567,16 @@ export function createStandbyServer({
           })
           return
         }
+        if (patch.enabled === true) {
+          const stageLock = await readStageActionLock('autoSync')
+          if (stageLock?.locked) {
+            sendJson(response, 409, {
+              error: stageLock.code ?? 'stage_locked',
+              message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能开启自动同步。',
+            })
+            return
+          }
+        }
         try {
           const status = await autoSyncController.configure(patch)
           sendJson(response, 200, status)
@@ -550,6 +590,14 @@ export function createStandbyServer({
         return
       }
       if (isAutoSyncRunRoute) {
+        const stageLock = await readStageActionLock('autoSync')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能执行自动同步。',
+          })
+          return
+        }
         try {
           const status = await autoSyncController.runNow()
           sendJson(response, 200, status)
@@ -622,6 +670,14 @@ export function createStandbyServer({
         if (method === 'GET') {
           const record = await readBaseline(effectiveStateDir)
           sendJson(response, 200, { baseline: baselineMetadata(record) })
+          return
+        }
+        const stageLock = await readStageActionLock('baselineEdit')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能修改源端基线。',
+          })
           return
         }
         if (method === 'DELETE') {
@@ -808,6 +864,14 @@ export function createStandbyServer({
           })
           return
         }
+        const stageLock = await readStageActionLock('stagingSync')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能推送暂存。',
+          })
+          return
+        }
         const operation = operations.start('staging-sync', {
           label: '推送暂存到目标端',
           message: '准备源端清单',
@@ -887,6 +951,14 @@ export function createStandbyServer({
           sendJson(response, 409, {
             error: 'role_state_not_active',
             message: '本机当前不是活动写者（已写栅栏），不能同步 Profile 到目标暂存。',
+          })
+          return
+        }
+        const stageLock = await readStageActionLock('profileSync')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能推送 Profile 插件。',
           })
           return
         }
@@ -1078,6 +1150,14 @@ export function createStandbyServer({
           sendJson(response, 409, {
             error: 'auto_sync_in_progress',
             message: '自动同步正在推送增量，请稍后再试。',
+          })
+          return
+        }
+        const stageLock = await readStageActionLock('workspaceSync')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能推送工作区文件。',
           })
           return
         }
@@ -1300,6 +1380,12 @@ export function createStandbyServer({
           sendJson(response, 409, { error: 'activation_not_configured', message: '尚未配置目标接收端或连接密钥。' })
           return
         }
+        const operation = operations.start('activation-release-fence', {
+          label: '解除源端写栅栏（未写入目标文件）',
+          message: '核对目标状态并解除源端写栅栏',
+          unit: 'steps',
+          total: null,
+        })
         try {
           const client = await createPeerClient(config)
           const result = await releaseFailedSourceFence({
@@ -1312,8 +1398,16 @@ export function createStandbyServer({
             previousActivationId: result.previousActivationId,
             generation: result.roleState.generation,
           })
+          operation.complete({
+            message: '源端写栅栏已解除',
+            result: {
+              previousActivationId: result.previousActivationId,
+              generation: result.roleState.generation,
+            },
+          })
           sendJson(response, 200, { ok: true, ...result })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ActivationRunError || error instanceof LinkError) {
             await activityLog.action('activation.fence_release_failed', '解除源端写栅栏失败', {
               code: error.code,
@@ -1354,6 +1448,12 @@ export function createStandbyServer({
           sendJson(response, 409, { error: 'activation_not_configured', message: '尚未配置目标接收端或连接密钥。' })
           return
         }
+        const operation = operations.start('activation-cancel-fence', {
+          label: '取消源端写栅栏（恢复活动源端）',
+          message: '核对目标状态并恢复活动源端',
+          unit: 'steps',
+          total: null,
+        })
         try {
           const client = await createPeerClient(config)
           const result = await cancelSourceFence({
@@ -1369,8 +1469,17 @@ export function createStandbyServer({
             targetDshProcessCount: result.targetDshProcessCount ?? null,
             confirmationCleared: result.confirmationCleared === true,
           })
+          operation.complete({
+            message: '源端已恢复活动写者',
+            result: {
+              previousActivationId: result.previousActivationId,
+              generation: result.roleState.generation,
+              confirmationCleared: result.confirmationCleared === true,
+            },
+          })
           sendJson(response, 200, { ok: true, ...result })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof ActivationRunError || error instanceof LinkError) {
             await activityLog.action('activation.fence_cancel_failed', '取消源端写栅栏失败', {
               code: error.code,
@@ -1394,6 +1503,12 @@ export function createStandbyServer({
           })
           return
         }
+        const operation = operations.start('activation-fence', {
+          label: '源端进入写栅栏',
+          message: '写入本机源端写栅栏状态',
+          unit: 'steps',
+          total: null,
+        })
         try {
           const role = await fenceSourceOwnership({
             roleStore,
@@ -1403,12 +1518,20 @@ export function createStandbyServer({
             activationId: role.activationId,
             generation: role.generation,
           })
+          operation.complete({
+            message: '源端已进入写栅栏',
+            result: {
+              activationId: role.activationId,
+              generation: role.generation,
+            },
+          })
           sendJson(response, 200, {
             ok: true,
             roleState: roleStateSummary(role),
             activationId: role.activationId,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof RoleFlipError) {
             await activityLog.action('activation.fence_failed', '源端进入写栅栏失败', {
               code: error.code,
@@ -1433,6 +1556,12 @@ export function createStandbyServer({
           return
         }
         const activationId = confirmationStatus.confirmation.id
+        const operation = operations.start('activation-claim', {
+          label: '完成所有权翻转',
+          message: '声明目标所有权并写入源端角色',
+          unit: 'steps',
+          total: null,
+        })
         try {
           const client = await createPeerClient(config)
           const role = await completeSourceOwnership({
@@ -1448,12 +1577,22 @@ export function createStandbyServer({
             owner: role.owner,
             state: role.state,
           })
+          operation.complete({
+            message: '所有权翻转完成',
+            result: {
+              activationId,
+              generation: role.generation,
+              owner: role.owner,
+              state: role.state,
+            },
+          })
           sendJson(response, 200, {
             ok: true,
             roleState: roleStateSummary(role),
             activationId,
           })
         } catch (error) {
+          operation.fail(error)
           if (error instanceof RoleFlipError || error instanceof LinkError) {
             await activityLog.action('activation.claim_failed', '所有权翻转失败', {
               activationId,
@@ -1492,6 +1631,14 @@ export function createStandbyServer({
           sendJson(response, 409, {
             error: 'auto_sync_in_progress',
             message: '自动同步正在推送增量，请稍后再执行激活准备。',
+          })
+          return
+        }
+        const stageLock = await readStageActionLock('activationPrepare')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能重新执行激活准备。',
           })
           return
         }
@@ -1873,6 +2020,14 @@ export function createStandbyServer({
         if (!body || typeof body !== 'object' || Array.isArray(body)
           || !body.paths || typeof body.paths !== 'object' || Array.isArray(body.paths)) {
           sendJson(response, 400, { error: 'invalid_storage_paths_request', message: '热备目录配置请求需要 paths 对象。' })
+          return
+        }
+        const stageLock = await readStageActionLock('storageConfig')
+        if (stageLock?.locked) {
+          sendJson(response, 409, {
+            error: stageLock.code ?? 'stage_locked',
+            message: stageLock.message ?? '目标端已进入写入或所有权翻转阶段，不能修改热备目录配置。',
+          })
           return
         }
         let resolved

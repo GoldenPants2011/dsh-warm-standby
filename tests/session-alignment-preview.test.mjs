@@ -12,6 +12,8 @@ import {
   SESSION_PREVIEW_SCHEMA,
 } from '../src/session-alignment-preview.js'
 import { STAGING_STATE_SCHEMA } from '../src/staging-engine.js'
+import { createOperationTracker } from '../src/operation-progress.js'
+import { saveStandbyPathsConfig } from '../src/standby-paths.js'
 import { decodeZstdFrame, scanZstdFrames } from '../src/zstd-frames.js'
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
@@ -363,10 +365,16 @@ test('target UI exposes session alignment and gated preview job API', async t =>
     JSON.stringify(fixture.state, null, 2),
     'utf8',
   )
+  await saveStandbyPathsConfig({
+    stateDir: fixture.stateDir,
+    side: 'target',
+    updates: { stagingDir: fixture.stagingDir },
+  })
+  const progress = createOperationTracker()
   const server = createReceiverUiServer({
     stateDir: fixture.stateDir,
-    stagingDir: fixture.stagingDir,
     linkPort: 43170,
+    progress,
   })
   const baseUrl = await listen(server)
   t.after(() => new Promise(resolve => server.close(() => resolve())))
@@ -436,6 +444,43 @@ test('target UI exposes session alignment and gated preview job API', async t =>
   assert.equal(status.sessionPreview.job.groupMovedSessions, 1)
   assert.equal(status.sessionPreview.lastReport.stats.completedSessions, 2)
   assert.equal(status.sessionPreview.lastReport.stats.skippedOrphans, 1)
+
+  const progressPayload = await (await fetch(`${baseUrl}/api/target/progress`)).json()
+  const previewOperation = progressPayload.operations.find(item => item.key === 'session-preview')
+  assert.equal(previewOperation.state, 'completed')
+  assert.equal(previewOperation.completed, 2)
+  assert.equal(previewOperation.total, 2)
+  const mappingPayload = await (await fetch(`${baseUrl}/api/target/path-mapping`)).json()
+  assert.equal(mappingPayload.flowGates.stage06Started, false)
+
+  await writeFile(path.join(fixture.stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  const lockedStatus = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(lockedStatus.flow.gates.stage06Started, true)
+  assert.equal(lockedStatus.flow.gates.actions.sessionPreview.locked, true)
+  assert.equal(lockedStatus.flow.gates.actions.profileInstall.locked, true)
+  assert.equal(lockedStatus.flow.gates.actions.activationBackup.locked, true)
+  assert.equal(lockedStatus.flow.gates.actions.mappingEdit.locked, true)
+  assert.equal(lockedStatus.flow.gates.actions.workspaceFilesApply.locked, false)
+  const lockedPreview = await fetch(`${baseUrl}/api/target/session-alignment/preview`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(lockedPreview.status, 409)
+  assert.equal((await lockedPreview.json()).error, 'stage_locked')
+  const lockedMapping = await fetch(`${baseUrl}/api/target/path-mapping`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mappings: { w1: fixture.targetW1, w2: fixture.sourceW2 } }),
+  })
+  assert.equal(lockedMapping.status, 409)
+  assert.equal((await lockedMapping.json()).error, 'stage_locked')
+
+  await writeFile(path.join(fixture.stateDir, 'activation-apply-run.json'), '{}', 'utf8')
+  const afterDshStatus = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(afterDshStatus.flow.gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(afterDshStatus.flow.gates.actions.workspaceFilesApply.code, 'stage_locked_after_dsh_apply')
+  assert.equal(afterDshStatus.flow.gates.actions.dshDataApply.locked, true)
 
   const duplicateWarnings = status.pathMapping.workspaces.filter(item => item.title === '共享工作区')
   assert.equal(duplicateWarnings.length, 2)

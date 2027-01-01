@@ -528,6 +528,42 @@ function isBusy() {
     || state.preflightLoading
 }
 
+function stageFlowGates() {
+  return state.autoSync?.targetFlowGates ?? state.staging?.flow?.gates ?? null
+}
+
+function stageActionLock(action) {
+  return stageFlowGates()?.actions?.[action] ?? null
+}
+
+function isStageActionLocked(action) {
+  return stageActionLock(action)?.locked === true
+}
+
+function stageActionLockTitle(action, fallback) {
+  const lock = stageActionLock(action)
+  return lock?.locked ? (lock.message ?? fallback) : fallback
+}
+
+function renderStageLockBanner() {
+  const gates = stageFlowGates()
+  if (gates?.stage06Started !== true) return null
+  const message = gates.actions?.mappingEdit?.message
+    ?? gates.actions?.stagingSync?.message
+    ?? '目标端已进入写入或所有权翻转阶段，更早阶段的改动已锁定。'
+  return h(
+    'div',
+    { className: 'alert alert-warn', role: 'status' },
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+    h(
+      'div',
+      { className: 'alert-body' },
+      h('strong', null, '阶段锁已启用'),
+      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。`),
+    ),
+  )
+}
+
 async function loadEnvironment() {
   if (isBusy()) return
   state.loading = true
@@ -850,6 +886,7 @@ async function loadAutoSync() {
     if (!response.ok) {
       throw new Error(payload?.message ?? `读取自动同步状态失败（HTTP ${response.status}）。`)
     }
+    const previousGates = JSON.stringify(state.autoSync?.targetFlowGates ?? null)
     state.autoSync = payload
     state.autoSyncError = null
     if (!state.autoSyncDraft) {
@@ -857,6 +894,9 @@ async function loadAutoSync() {
         pollSeconds: String((payload.pollMs ?? 3000) / 1000),
         quietSeconds: String((payload.quietMs ?? 10000) / 1000),
       }
+    }
+    if (previousGates !== JSON.stringify(payload?.targetFlowGates ?? null)) {
+      void loadStagingStatus()
     }
   } catch (error) {
     state.autoSyncError = error?.message ?? String(error)
@@ -986,6 +1026,8 @@ async function runAutoSyncNow() {
 
 function renderAutoSyncCard() {
   const autoSync = state.autoSync
+  const autoLock = stageActionLock('autoSync')
+  const autoLocked = autoLock?.locked === true
   const badges = []
   if (autoSync?.enabled) badges.push(badge('源端开启', 'success'))
   else if (autoSync) badges.push(badge('源端关闭', 'neutral'))
@@ -1015,8 +1057,10 @@ function renderAutoSyncCard() {
         className: 'btn btn-primary',
         type: 'button',
         onClick: toggleAutoSync,
-        disabled: state.autoSyncSaving || !autoSync,
-        title: '切换源端自动同步开关。只有源端与目标端都开启、且源端为活动写者时才会自动推送；只影响自动同步，不影响手动同步与激活流程。',
+        disabled: state.autoSyncSaving || !autoSync || (autoLocked && autoSync?.enabled !== true),
+        title: autoLocked && autoSync?.enabled !== true
+          ? autoLock.message
+          : '切换源端自动同步开关。只有源端与目标端都开启、且源端为活动写者时才会自动推送；只影响自动同步，不影响手动同步与激活流程。',
       },
       state.autoSyncSaving ? '保存中…' : (autoSync?.enabled ? '关闭源端自动同步' : '开启源端自动同步'),
     ),
@@ -1026,8 +1070,10 @@ function renderAutoSyncCard() {
         className: 'btn',
         type: 'button',
         onClick: runAutoSyncNow,
-        disabled: state.autoSyncRunBusy || !autoSync,
-        title: '忽略安静窗口立即执行一次自动同步：生成清单、与基线比较并推送会话/附件/workspace.json 与工作区文件的增量到目标暂存；不写目标活动数据。',
+        disabled: state.autoSyncRunBusy || !autoSync || autoLocked,
+        title: autoLocked
+          ? autoLock.message
+          : '忽略安静窗口立即执行一次自动同步：生成清单、与基线比较并推送会话/附件/workspace.json 与工作区文件的增量到目标暂存；不写目标活动数据。',
       },
       state.autoSyncRunBusy ? '正在同步…' : '立即同步一次',
     ),
@@ -2674,7 +2720,8 @@ function renderIncrementalCard() {
   }
 
   let hint
-  if (!state.manifest) hint = '请先生成清单；清单就绪后才能记录本机基线。'
+  if (isStageActionLocked('baselineEdit')) hint = stageActionLock('baselineEdit')?.message
+  else if (!state.manifest) hint = '请先生成清单；清单就绪后才能记录本机基线。'
   else if (!state.manifest.ready) hint = '当前清单尚未就绪，不能记录基线。'
   else if (!baseline.exists) hint = '将当前已验证的清单保存为本机基线；之后可继续产生变化并检测增量。'
   else hint = '基线已记录；源端继续产生变化后点击“检测增量”。'
@@ -2688,8 +2735,8 @@ function renderIncrementalCard() {
         className: `btn${baseline.exists ? '' : ' btn-primary'}`,
         type: 'button',
         onClick: recordBaseline,
-        disabled: isBusy() || !state.manifest?.ready,
-        title: '把当前已验证的源端清单保存为本机基线；不会发送或删除目标数据。',
+        disabled: isBusy() || !state.manifest?.ready || isStageActionLocked('baselineEdit'),
+        title: stageActionLockTitle('baselineEdit', '把当前已验证的源端清单保存为本机基线；不会发送或删除目标数据。'),
       },
       state.baselineAction === 'save' ? '正在记录基线…' : '记录当前清单为基线',
     ),
@@ -2710,8 +2757,8 @@ function renderIncrementalCard() {
         className: 'btn btn-danger',
         type: 'button',
         onClick: clearBaseline,
-        disabled: isBusy() || !baseline.exists,
-        title: '只清除本机保存的基线；不修改清单、目标端或 DSH 数据。',
+        disabled: isBusy() || !baseline.exists || isStageActionLocked('baselineEdit'),
+        title: stageActionLockTitle('baselineEdit', '只清除本机保存的基线；不修改清单、目标端或 DSH 数据。'),
       },
       state.baselineAction === 'clear' ? '正在清除基线…' : '清除基线',
     ),
@@ -2907,8 +2954,8 @@ function renderStagingCard() {
           className: 'btn btn-primary',
           type: 'button',
           onClick: syncStaging,
-          disabled: isBusy() || state.stagingLoading || staging.online !== true,
-          title: '由本机源端发起：通过加密链路把当前源端清单和差异推送到目标暂存；不写目标活动 DSH 或工作区。',
+          disabled: isBusy() || state.stagingLoading || staging.online !== true || isStageActionLocked('stagingSync'),
+          title: stageActionLockTitle('stagingSync', '由本机源端发起：通过加密链路把当前源端清单和差异推送到目标暂存；不写目标活动 DSH 或工作区。'),
         },
         state.stagingSyncing ? '正在推送…' : '推送到目标暂存',
       ),
@@ -2918,8 +2965,8 @@ function renderStagingCard() {
           className: 'btn',
           type: 'button',
           onClick: syncProfile,
-          disabled: isBusy() || state.stagingLoading || staging.online !== true,
-          title: '只把 Profile 插件投影推送到目标暂存；不安装、不写目标活动 Profile，不含凭据与配置。',
+          disabled: isBusy() || state.stagingLoading || staging.online !== true || isStageActionLocked('profileSync'),
+          title: stageActionLockTitle('profileSync', '只把 Profile 插件投影推送到目标暂存；不安装、不写目标活动 Profile，不含凭据与配置。'),
         },
         state.profileSyncing ? '正在推送 Profile…' : '推送 Profile 插件',
       ),
@@ -3171,8 +3218,8 @@ function renderActivationCard() {
         className: 'btn btn-primary',
         type: 'button',
         onClick: prepareActivation,
-        disabled: isBusy() || state.staging?.online !== true,
-        title: '执行最终暂存同步、Profile 与工作区文件增量同步并生成限时确认；不会创建目标端激活前备份，不写目标活动数据、不翻转角色。',
+        disabled: isBusy() || state.staging?.online !== true || isStageActionLocked('activationPrepare'),
+        title: stageActionLockTitle('activationPrepare', '执行最终暂存同步、Profile 与工作区文件增量同步并生成限时确认；不会创建目标端激活前备份，不写目标活动数据、不翻转角色。'),
       },
       state.activationPreparing ? '正在做最终同步与预检…' : '执行激活准备（最终同步）',
     ),
@@ -3480,8 +3527,8 @@ function renderWorkspaceFilesCard() {
         className: 'btn btn-primary',
         type: 'button',
         onClick: syncWorkspaceFiles,
-        disabled: isBusy() || state.staging?.online !== true,
-        title: '由本机源端把选中的工作区文件推送到目标暂存；不写目标活动工作区，源端进入写栅栏后会拒绝推送。',
+        disabled: isBusy() || state.staging?.online !== true || isStageActionLocked('workspaceSync'),
+        title: stageActionLockTitle('workspaceSync', '由本机源端把选中的工作区文件推送到目标暂存；不写目标活动工作区，源端进入写栅栏后会拒绝推送。'),
       },
       state.workspaceSyncing ? '正在推送工作区文件…' : '推送工作区文件到目标暂存',
     ),
@@ -3563,7 +3610,7 @@ function renderStorageCard() {
     ),
     h(
       'button',
-      { className: 'btn btn-primary', type: 'button', onClick: saveSourceStoragePaths, disabled: isBusy() || !storage, title: '保存本机热备目录配置到状态目录的 paths.json，重启源端应用后生效；不会自动迁移已有数据。' },
+      { className: 'btn btn-primary', type: 'button', onClick: saveSourceStoragePaths, disabled: isBusy() || !storage || isStageActionLocked('storageConfig'), title: stageActionLockTitle('storageConfig', '保存本机热备目录配置到状态目录的 paths.json，重启源端应用后生效；不会自动迁移已有数据。') },
       state.storageSaving ? '正在保存…' : '保存热备目录配置',
     ),
     h('span', { className: 'muted small' }, '修改写入状态目录的 paths.json，重启源端应用后生效；目录必须为绝对路径。请在进入热备流程前配置。'),
@@ -3759,7 +3806,14 @@ function render() {
   }
 
   main.append(renderFooter(data))
-  const top = [renderHeader(data), renderRoleIndicator(), renderFlowChain(flowCurrentIndex()), renderProgressPanel()]
+  const lockBanner = renderStageLockBanner()
+  const top = [
+    renderHeader(data),
+    renderRoleIndicator(),
+    renderFlowChain(flowCurrentIndex()),
+    ...(lockBanner ? [lockBanner] : []),
+    renderProgressPanel(),
+  ]
   if (data) top.push(renderGlance(data))
   top.push(main)
   top.push(renderBackToTop())

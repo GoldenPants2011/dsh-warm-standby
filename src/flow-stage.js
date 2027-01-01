@@ -39,6 +39,85 @@ export function computeFlowStageIndex({
   return 0
 }
 
+function openActionLock() {
+  return { locked: false, code: null, message: null }
+}
+
+function blockedActionLock(code, message) {
+  return { locked: true, code, message }
+}
+
+/**
+ * Derive action interlocks from durable target evidence and both role states.
+ * Once stage 06 has started (source fenced, target activating/active, or any
+ * target write record exists), earlier-stage mutating actions are locked.
+ * Read-only actions and explicit recovery actions are intentionally not listed.
+ */
+export function computeFlowActionLocks({
+  sourceRole = null,
+  targetRole = null,
+  applyRuns = null,
+} = {}) {
+  const sourceState = sourceRole?.state ?? null
+  const targetState = targetRole?.state ?? null
+  const targetActive = targetState === 'active'
+  const dshApplied = applyRuns?.activation === true
+  const writeStarted = applyRuns?.workspaceFiles === true || dshApplied
+  const fenced = sourceState === 'fenced' || targetState === 'activating'
+  const stage06Started = targetActive || fenced || writeStarted
+
+  let stageMessage = null
+  if (targetActive) {
+    stageMessage = '目标端已是活动写者，更早阶段的改动已锁定；如需回到源端，请使用正式回切流程。'
+  } else if (fenced) {
+    stageMessage = '源端已进入写栅栏或目标端正在激活，更早阶段的改动已锁定，避免与激活流程并发。'
+  } else if (writeStarted) {
+    stageMessage = '目标端已有工作区文件或目标 DSH 数据写入记录，更早阶段的改动已锁定，避免覆盖或破坏已写入的目标数据。'
+  }
+  const earlyAction = stage06Started
+    ? blockedActionLock('stage_locked', stageMessage)
+    : openActionLock()
+  const workspaceFilesApply = targetActive
+    ? blockedActionLock('stage_locked', stageMessage)
+    : dshApplied
+      ? blockedActionLock(
+        'stage_locked_after_dsh_apply',
+        '目标 DSH 数据已应用，不能再补写目标工作区文件；如需重新激活，请先按正式回切流程归档旧记录。',
+      )
+      : openActionLock()
+  const dshDataApply = targetActive
+    ? blockedActionLock('stage_locked', stageMessage)
+    : dshApplied
+      ? blockedActionLock(
+        'stage_locked_after_dsh_apply',
+        '目标 DSH 数据已写入，不能重复应用；如需重新激活，请先按正式回切流程归档旧记录。',
+      )
+      : openActionLock()
+
+  return {
+    stage06Started,
+    fenced,
+    writeStarted,
+    dshApplied,
+    targetActive,
+    actions: {
+      stagingSync: earlyAction,
+      profileSync: earlyAction,
+      workspaceSync: earlyAction,
+      baselineEdit: earlyAction,
+      storageConfig: earlyAction,
+      mappingEdit: earlyAction,
+      sessionPreview: earlyAction,
+      profileInstall: earlyAction,
+      activationBackup: earlyAction,
+      activationPrepare: earlyAction,
+      autoSync: earlyAction,
+      workspaceFilesApply,
+      dshDataApply,
+    },
+  }
+}
+
 export async function readTargetFlowArtifacts(stateDir) {
   const backup = await readActivationBackup(stateDir).catch(() => null)
   const base = path.resolve(stateDir)

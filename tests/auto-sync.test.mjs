@@ -24,6 +24,7 @@ function controllerHarness({
 } = {}) {
   let currentNow = 0
   let targetEnabledValue = targetEnabled
+  let targetFlowGatesValue = null
   let roleValue = { ...role }
   let snapshot = {
     signature: 'sig1',
@@ -66,7 +67,7 @@ function controllerHarness({
     },
     sendHeartbeat: async payload => {
       heartbeats.push(payload)
-      return { startupGuard: null, autoSyncEnabled: targetEnabledValue }
+      return { startupGuard: null, autoSyncEnabled: targetEnabledValue, flowGates: targetFlowGatesValue }
     },
     log: async (event, message, details) => {
       logs.push({ event, message, details })
@@ -92,6 +93,9 @@ function controllerHarness({
     },
     setTargetEnabled(value) {
       targetEnabledValue = value
+    },
+    setFlowGates(value) {
+      targetFlowGatesValue = value
     },
   }
 }
@@ -418,4 +422,34 @@ test('controller waits while a DSH turn is active even when no data changes', as
   assert.equal(status.state, 'synced')
   assert.equal(h.heartbeats.at(-1).activity.busy, false)
   assert.equal(h.heartbeats.at(-1).activity.drained, true)
+})
+
+test('controller pauses automatic and manual sync when the target reports a stage lock', async () => {
+  const h = controllerHarness()
+  h.setFlowGates({
+    stage06Started: true,
+    actions: {
+      autoSync: {
+        locked: true,
+        code: 'stage_locked',
+        message: '目标端已有写入记录，自动同步已暂停。',
+      },
+    },
+  })
+  let status = await h.controller.tickOnce()
+  assert.equal(status.state, 'paused')
+  assert.equal(status.reason, 'target_flow_locked')
+  assert.equal(status.targetFlowGates.actions.autoSync.locked, true)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.heartbeats.at(-1).autoSync.enabled, true)
+
+  await assert.rejects(
+    () => h.controller.runNow(),
+    error => error instanceof AutoSyncError && error.code === 'stage_locked',
+  )
+  assert.equal(h.calls.length, 0)
+
+  h.setFlowGates(null)
+  status = await h.controller.tickOnce()
+  assert.equal(status.reason, 'quiet_window')
 })

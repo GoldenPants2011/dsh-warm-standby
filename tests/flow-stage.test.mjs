@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  computeFlowActionLocks,
   computeFlowStageIndex,
   mirrorSourceRole,
   readSourceRoleMirror,
@@ -60,4 +61,53 @@ test('source role mirror and target artifacts are read back without DSH content'
     activationBackup: true,
     applyRuns: { workspaceFiles: true, activation: true },
   })
+})
+
+test('flow action locks protect earlier stages once stage 06 starts', () => {
+  const activeSource = { state: 'active', owner: 'source', generation: 1 }
+  const fencedSource = { state: 'fenced', owner: 'source', generation: 1 }
+  const standbyTarget = { state: 'standby', owner: 'source', generation: 1 }
+  const activeTarget = { state: 'active', owner: 'target', generation: 2 }
+
+  let gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: standbyTarget })
+  assert.equal(gates.stage06Started, false)
+  assert.equal(gates.actions.stagingSync.locked, false)
+  assert.equal(gates.actions.mappingEdit.locked, false)
+  assert.equal(gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(gates.actions.dshDataApply.locked, false)
+
+  gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: standbyTarget, applyRuns: { workspaceFiles: true } })
+  assert.equal(gates.stage06Started, true)
+  assert.equal(gates.writeStarted, true)
+  assert.equal(gates.actions.stagingSync.locked, true)
+  assert.equal(gates.actions.stagingSync.code, 'stage_locked')
+  assert.equal(gates.actions.mappingEdit.locked, true)
+  assert.equal(gates.actions.profileInstall.locked, true)
+  assert.equal(gates.actions.activationBackup.locked, true)
+  assert.equal(gates.actions.activationPrepare.locked, true)
+  assert.equal(gates.actions.autoSync.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(gates.actions.dshDataApply.locked, false)
+
+  gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: standbyTarget, applyRuns: { activation: true } })
+  assert.equal(gates.dshApplied, true)
+  assert.equal(gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.code, 'stage_locked_after_dsh_apply')
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.code, 'stage_locked_after_dsh_apply')
+
+  gates = computeFlowActionLocks({ sourceRole: fencedSource, targetRole: standbyTarget })
+  assert.equal(gates.fenced, true)
+  assert.equal(gates.stage06Started, true)
+  assert.equal(gates.actions.mappingEdit.locked, true)
+  assert.equal(gates.actions.activationBackup.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(gates.actions.dshDataApply.locked, false)
+
+  gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: activeTarget })
+  assert.equal(gates.targetActive, true)
+  assert.equal(gates.actions.stagingSync.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.match(gates.actions.workspaceFilesApply.message, /回切/)
 })

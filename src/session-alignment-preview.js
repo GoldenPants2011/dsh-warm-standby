@@ -56,6 +56,7 @@ export function createSessionAlignmentPreviewController({
   stateDir,
   loadMappingView,
   previewRoot = null,
+  progress = null,
 } = {}) {
   if (!receiver) throw new Error('receiver is required')
   if (!stateDir) throw new Error('stateDir is required')
@@ -177,10 +178,28 @@ export function createSessionAlignmentPreviewController({
     }
     running = true
     const currentJob = job
+    const operation = typeof progress?.start === 'function'
+      ? progress.start('session-preview', {
+          label: '会话路径改写预览',
+          message: job.message,
+          phase: 'starting',
+          unit: 'sessions',
+          total: plan.summary.alignedSessions,
+        })
+      : null
 
     runner = (async () => {
       try {
-        await executePreview({ job: currentJob, plan, mappingView })
+        await executePreview({ job: currentJob, plan, mappingView, operation })
+        operation?.complete({
+          message: currentJob.message,
+          result: {
+            id: currentJob.id,
+            completedSessions: currentJob.completedSessions,
+            changedSessions: currentJob.changedSessions,
+            groupMovedSessions: currentJob.groupMovedSessions,
+          },
+        })
       } catch (error) {
         currentJob.state = 'failed'
         currentJob.phase = 'failed'
@@ -188,6 +207,7 @@ export function createSessionAlignmentPreviewController({
         currentJob.message = `会话改写预览失败：${currentJob.error.message}`
         currentJob.finishedAt = nowIso()
         currentJob.updatedAt = currentJob.finishedAt
+        operation?.fail(error)
         await rm(outputDir, { recursive: true, force: true }).catch(() => {})
         await rm(reportFile, { force: true }).catch(() => {})
       } finally {
@@ -199,7 +219,7 @@ export function createSessionAlignmentPreviewController({
     return { started: true, job: publicJob(job) }
   }
 
-  async function executePreview({ job: currentJob, plan, mappingView }) {
+  async function executePreview({ job: currentJob, plan, mappingView, operation = null }) {
     const roots = buildRewriteRoots(mappingView)
     const alignedItems = plan.items.filter(item => item.status === 'aligned')
     currentJob.totalSessions = alignedItems.length
@@ -214,6 +234,12 @@ export function createSessionAlignmentPreviewController({
     currentJob.phase = 'rewriting'
     currentJob.message = '正在读取暂存会话并生成改写预览…'
     currentJob.updatedAt = nowIso()
+    operation?.update({
+      phase: 'rewriting',
+      message: currentJob.message,
+      completed: 0,
+      total: currentJob.totalSessions,
+    })
 
     const reportItems = []
     for (let index = 0; index < alignedItems.length; index += 1) {
@@ -251,6 +277,12 @@ export function createSessionAlignmentPreviewController({
       if (stats.changedFrames > 0) currentJob.changedSessions += 1
       if (item.needsGroupMove) currentJob.groupMovedSessions += 1
       currentJob.updatedAt = nowIso()
+      operation?.update({
+        phase: 'rewriting',
+        message: `已处理 ${index + 1}/${alignedItems.length} 个会话`,
+        completed: currentJob.completedSessions,
+        total: currentJob.totalSessions,
+      })
 
       reportItems.push({
         id: item.id,

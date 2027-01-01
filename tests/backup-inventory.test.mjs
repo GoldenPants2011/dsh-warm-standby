@@ -8,6 +8,7 @@ import {
   inspectTargetBackups,
 } from '../src/backup-inventory.js'
 import { createReceiverUiServer } from '../src/receiver-ui-server.js'
+import { createOperationTracker } from '../src/operation-progress.js'
 
 async function writeFileAt(file, bytes) {
   await mkdir(path.dirname(file), { recursive: true })
@@ -216,7 +217,8 @@ test('backup cleanup deletes selected unreferenced entries and archived entries 
 
 test('target backup API lists inventory and deletes only explicitly confirmed unreferenced backups', async t => {
   const fixture = await createBackupFixture(t)
-  const server = createReceiverUiServer({ stateDir: fixture.stateDir, linkPort: 43170 })
+  const progress = createOperationTracker()
+  const server = createReceiverUiServer({ stateDir: fixture.stateDir, linkPort: 43170, progress })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -277,6 +279,11 @@ test('target backup API lists inventory and deletes only explicitly confirmed un
   const result = await deleted.json()
   assert.equal(result.ok, true)
   assert.equal(result.freedBytes, 50)
+  const progressPayload = await (await fetch(`${baseUrl}/api/target/progress`)).json()
+  const cleanup = progressPayload.operations.find(item => item.key === 'target-backup-cleanup')
+  assert.equal(cleanup.state, 'completed')
+  assert.equal(cleanup.result.deleted, 1)
+  assert.equal(cleanup.result.freedBytes, 50)
   await assert.rejects(() => access(path.join(fixture.backups, 'dsh-unused')))
   const after = await (await fetch(`${baseUrl}/api/target/backups`)).json()
   assert.equal(after.entries.some(entry => entry.name === 'dsh-unused'), false)

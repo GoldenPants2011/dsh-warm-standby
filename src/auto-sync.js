@@ -355,6 +355,7 @@ export function createAutoSyncController({
   let lastHeartbeatError = null
   let targetGuard = null
   let targetAutoSyncEnabled = null
+  let targetFlowGates = null
   let lastSessionBusy = false
 
   const nowMs = () => now().getTime()
@@ -414,6 +415,14 @@ export function createAutoSyncController({
         state: 'paused',
         reason: 'target_auto_sync_disabled',
         message: '目标端已关闭自动同步；需要两端都开启才会自动推送。',
+      }
+    }
+    const autoSyncLock = targetFlowGates?.actions?.autoSync
+    if (autoSyncLock?.locked === true) {
+      return {
+        state: 'paused',
+        reason: 'target_flow_locked',
+        message: autoSyncLock.message ?? '目标端已进入写入或所有权翻转阶段，自动同步已暂停。',
       }
     }
     if (snapshotError) {
@@ -570,6 +579,9 @@ export function createAutoSyncController({
       } else {
         targetAutoSyncEnabled = null
       }
+      targetFlowGates = response && typeof response === 'object' && Object.prototype.hasOwnProperty.call(response, 'flowGates')
+        ? (response.flowGates ?? null)
+        : null
     } catch (error) {
       lastHeartbeatError = {
         code: error?.code ?? 'heartbeat_failed',
@@ -578,6 +590,7 @@ export function createAutoSyncController({
       }
       targetGuard = null
       targetAutoSyncEnabled = null
+      targetFlowGates = null
     }
   }
 
@@ -702,6 +715,7 @@ export function createAutoSyncController({
       const bothEnabled = config.enabled === true
         && peerConfigured === true
         && targetAutoSyncEnabled === true
+        && targetFlowGates?.actions?.autoSync?.locked !== true
       if (!bothEnabled) {
         lastSnapshot = null
         lastObservedSignature = null
@@ -741,6 +755,11 @@ export function createAutoSyncController({
       }
       if (peerConfigured !== true) {
         throw new AutoSyncError('staging_not_configured', '尚未配置目标接收端或连接密钥。')
+      }
+      await sendHeartbeatSafe()
+      const autoSyncLock = targetFlowGates?.actions?.autoSync
+      if (autoSyncLock?.locked === true) {
+        throw new AutoSyncError(autoSyncLock.code ?? 'stage_locked', autoSyncLock.message ?? '目标端已进入写入或所有权翻转阶段，不能执行同步。')
       }
       if (snapshotError) {
         throw new AutoSyncError('activity_scan_failed', `活动检测失败：${snapshotError.message ?? snapshotError}`)
@@ -802,6 +821,7 @@ export function createAutoSyncController({
       syncing: busySyncing,
       sourceRole: roleSummary(role),
       roleError: roleError ? { code: roleError.code ?? 'role_state_error', message: roleError.message } : null,
+      targetFlowGates,
       activity: snapshot
         ? {
             ok: snapshot.ok === true,

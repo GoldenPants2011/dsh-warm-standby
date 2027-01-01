@@ -147,7 +147,8 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
     linkKeyFile: keyFile,
     autoSync: true,
   })
-  await listen(sourceServer)
+  const sourcePort = await listen(sourceServer)
+  const sourceBaseUrl = `http://127.0.0.1:${sourcePort}`
   t.after(() => new Promise(resolve => sourceServer.close(() => resolve())))
 
   await waitFor(() => {
@@ -210,4 +211,19 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   guardStatus = await guard.checkNow()
   assert.equal(guardStatus.state, 'dsh_running_ready')
   assert.equal(guardStatus.blockers.length, 0)
+
+  await writeFile(path.join(targetStateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  await waitFor(() => {
+    const status = sourceServer.autoSync.getStatus()
+    return status.reason === 'target_flow_locked' ? status : null
+  }, 'auto-sync paused by target stage lock')
+  const lockedSync = await fetch(`${sourceBaseUrl}/api/staging/sync`, { method: 'POST' })
+  assert.equal(lockedSync.status, 409)
+  assert.equal((await lockedSync.json()).error, 'stage_locked')
+  const lockedBaseline = await fetch(`${sourceBaseUrl}/api/baseline`, { method: 'POST' })
+  assert.equal(lockedBaseline.status, 409)
+  assert.equal((await lockedBaseline.json()).error, 'stage_locked')
+  const lockedRun = await fetch(`${sourceBaseUrl}/api/auto-sync/run`, { method: 'POST' })
+  assert.equal(lockedRun.status, 409)
+  assert.equal((await lockedRun.json()).error, 'stage_locked')
 })
