@@ -101,6 +101,7 @@
 ├─ activation-preview/             # 会话改写只读预览
 ├─ activation-backups/             # 活动 Profile、DSH 数据与工作区覆盖项的备份
 ├─ activation-apply/               # 目标 DSH 数据写入的 prepared/old 目录
+├─ activation-resets/              # 仅写工作区文件后归档的写入记录（返回准备阶段）
 ├─ activation-backup.json          # 最近一次激活前备份摘要
 ├─ workspace-files-apply-run.json  # 最近一次工作区文件应用记录
 ├─ activation-apply-run.json       # 最近一次目标 DSH 数据写入记录
@@ -210,7 +211,7 @@
 
 阶段索引由角色和 durable 产物推导：目标 `active` → 07；源端 `fenced`、目标 `activating` 或已有 apply 记录 → 06；已有激活前备份 → 05；已有暂存 → 04；存在角色状态 → 03；初始 → 01。阶段 02 的清单与基线由源端界面展示，不单独推进共享阶段索引。阶段 07 是操作者手动启动目标 DSH 并进行验证的阶段，应用不会自动完成。
 
-阶段锁（`computeFlowActionLocks`）使用同一份角色与持久写入记录：源端 `fenced`、目标端 `activating`/`active`，或目标端存在工作区文件/DSH 数据 apply 记录时视为阶段 06 已开始。此后阶段 01–05 的改动接口和界面按钮锁定并返回 `stage_locked`；目标 DSH 数据已写入后，工作区补写和重复 DSH 写入返回 `stage_locked_after_dsh_apply`。只读检查、取消/解除写栅栏、回切与旧归档备份清理保留。锁随目标端状态、加密 ping 和心跳响应下发；不持久化为独立文件，重启不会解除，正式回切归档旧记录后按剩余事实重新计算。自动同步在心跳获知阶段锁后暂停。
+阶段锁（`computeFlowActionLocks`）使用同一份角色与持久写入记录：源端 `fenced`、目标端 `activating`/`active`，或目标端存在工作区文件/DSH 数据 apply 记录时视为阶段 06 已开始。此后阶段 01–05 的改动接口和界面按钮锁定并返回 `stage_locked`；目标 DSH 数据已写入后，工作区补写和重复 DSH 写入返回 `stage_locked_after_dsh_apply`。只读检查、取消/解除写栅栏、回切与旧归档备份清理保留。仅写入目标工作区文件、尚未写入目标 DSH 数据且源端仍活动、目标端待命、目标 DSH 已停止时，目标端可归档 `workspace-files-apply-run.json` 到 `activation-resets/` 返回准备阶段；不恢复目标文件、不删除备份，阶段锁随记录移除重新计算，自动同步可在两端开关开启后恢复刷新目标暂存。锁随目标端状态、加密 ping 和心跳响应下发；不持久化为独立文件，重启不会解除，正式回切归档旧记录后按剩余事实重新计算。自动同步在心跳获知阶段锁后暂停。
 
 ## 同步流水线
 

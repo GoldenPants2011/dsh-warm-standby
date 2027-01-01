@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  archiveWorkspaceFilesApplyRecord,
   applyWorkspaceFilePlan,
   buildWorkspaceFileApplyPlan,
   WorkspaceFilesApplyError,
@@ -229,4 +230,70 @@ test('workspace file apply backs up overwritten files, writes adds, verifies and
   assert.equal(repeat.addedFiles, 0)
   assert.equal(repeat.overwrittenFiles, 0)
   assert.equal(repeat.unchangedFiles, 4)
+})
+
+test('workspace write record can be archived back to preparation without restoring target files', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-apply-rewind-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await createFixture(root)
+  await writeFile(path.join(fixture.stateDir, 'activation-backup.json'), JSON.stringify({
+    schema: 'dsh-warm-standby/activation-backup@1',
+    createdAt: '2026-01-02T00:00:00.000Z',
+    backupName: 'dsh-test',
+  }))
+  const backupsRoot = path.join(root, 'backups')
+  const probe = async () => ({ dshProcessCount: 0 })
+  await applyWorkspaceFilePlan({
+    stateDir: fixture.stateDir,
+    mappingView: fixture.mappingView,
+    objectsRoot: fixture.objectsRoot,
+    backupsRoot,
+    probe,
+    confirm: true,
+    now: new Date('2026-01-02T03:04:05.000Z'),
+  })
+  const recordFile = path.join(fixture.stateDir, 'workspace-files-apply-run.json')
+  const originalRecord = await readFile(recordFile, 'utf8')
+  await assert.rejects(
+    () => archiveWorkspaceFilesApplyRecord({ stateDir: fixture.stateDir }),
+    error => error instanceof WorkspaceFilesApplyError && error.code === 'workspace_files_rewind_confirmation_required',
+  )
+  await assert.rejects(
+    () => archiveWorkspaceFilesApplyRecord({
+      stateDir: fixture.stateDir,
+      confirm: true,
+      probe: async () => ({ dshProcessCount: 1 }),
+    }),
+    error => error instanceof WorkspaceFilesApplyError && error.code === 'target_dsh_running',
+  )
+  await writeFile(path.join(fixture.stateDir, 'activation-apply-run.json'), '{}', 'utf8')
+  await assert.rejects(
+    () => archiveWorkspaceFilesApplyRecord({ stateDir: fixture.stateDir, confirm: true, probe }),
+    error => error instanceof WorkspaceFilesApplyError && error.code === 'workspace_files_rewind_activation_applied',
+  )
+  await rm(path.join(fixture.stateDir, 'activation-apply-run.json'))
+  const result = await archiveWorkspaceFilesApplyRecord({
+    stateDir: fixture.stateDir,
+    confirm: true,
+    probe,
+    now: new Date('2026-01-02T03:06:00.000Z'),
+  })
+  assert.equal(result.schema, 'dsh-warm-standby/workspace-files-rewind-result@1')
+  assert.equal(result.archivedFile, 'workspace-files-apply-run.json')
+  assert.match(result.archiveName, /^2026-01-02T03-06-00-000Z-/)
+  await assert.rejects(stat(recordFile), { code: 'ENOENT' })
+  assert.equal(await readFile(path.join(result.archiveDir, 'workspace-files-apply-run.json'), 'utf8'), originalRecord)
+  const metadata = JSON.parse(await readFile(path.join(result.archiveDir, 'reset.json'), 'utf8'))
+  assert.equal(metadata.schema, 'dsh-warm-standby/workspace-files-rewind@1')
+  assert.equal(metadata.archivedAt, '2026-01-02T03:06:00.000Z')
+  assert.equal(await readFile(path.join(fixture.targetDir, 'change.txt'), 'utf8'), 'new-content')
+  assert.equal(
+    await readFile(path.join(backupsRoot, 'workspace-files', '2026-01-02T03-04-05-000Z', 'w1', 'change.txt'), 'utf8'),
+    'old',
+  )
+  assert.equal(metadata.reason.includes('不恢复已写入的目标工作区文件'), true)
+  await assert.rejects(
+    () => archiveWorkspaceFilesApplyRecord({ stateDir: fixture.stateDir, confirm: true, probe }),
+    error => error instanceof WorkspaceFilesApplyError && error.code === 'workspace_files_rewind_record_missing',
+  )
 })

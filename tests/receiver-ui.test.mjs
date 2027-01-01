@@ -6,6 +6,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createReceiverUiServer } from '../src/receiver-ui-server.js'
+import { mirrorSourceRole } from '../src/flow-stage.js'
+import { createInitialRoleState, RoleStateStore } from '../src/role-state.js'
 import { STAGING_STATE_SCHEMA } from '../src/staging-engine.js'
 
 async function listen(server) {
@@ -83,6 +85,9 @@ test('target UI status is loopback-only, read-only and exposes only a safe stagi
   assert.match(targetScript, /stage: '01'/)
   assert.match(targetScript, /stage: '06'/)
   assert.match(targetScript, /写入目标工作区文件/)
+  assert.match(targetScript, /归档写入记录并返回准备阶段/)
+  assert.match(targetScript, /rewindWorkspaceRecordFromUi/)
+  assert.match(targetScript, /api\/target\/workspace-files\/rewind/)
   assert.match(targetScript, /写入目标 DSH 数据（会话\/附件\/workspace\.json）/)
   assert.match(targetScript, /已排除（不参与写入）/)
   assert.match(targetScript, /已排除不参与写入的工作区/)
@@ -375,4 +380,87 @@ test('target UI locks earlier-stage mutations after a target write record exists
     assert.equal(response.status, 409, pathname)
     assert.equal((await response.json()).error, 'stage_locked_after_dsh_apply', pathname)
   }
+})
+
+test('target UI archives a workspace-only apply record back to preparation', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-target-ui-rewind-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'staging')
+  await mkdir(stateDir, { recursive: true })
+  await mkdir(stagingDir, { recursive: true })
+  await new RoleStateStore({ stateDir, localRole: 'target' }).ensure()
+  await mirrorSourceRole(stateDir, createInitialRoleState('source'))
+  await writeFile(
+    path.join(stateDir, 'workspace-files-apply-run.json'),
+    JSON.stringify({ schema: 'dsh-warm-standby/workspace-files-apply-run@1', appliedAt: '2027-01-01T05:37:33.775Z' }),
+    'utf8',
+  )
+  const server = createReceiverUiServer({
+    stateDir,
+    stagingDir,
+    linkPort: 43170,
+    systemProbe: async () => ({ dshProcessCount: 0 }),
+  })
+  const baseUrl = await listen(server)
+  t.after(() => new Promise(resolve => server.close(() => resolve())))
+
+  const before = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(before.flow.gates.stage06Started, true)
+  assert.equal(before.flow.gates.writeStarted, true)
+  assert.equal(before.flow.gates.actions.sessionPreview.locked, true)
+  assert.equal(before.flow.gates.actions.workspaceFilesApply.locked, false)
+  const noConfirm = await fetch(`${baseUrl}/api/target/workspace-files/rewind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(noConfirm.status, 400)
+  assert.equal((await noConfirm.json()).error, 'workspace_files_rewind_confirmation_required')
+  const response = await fetch(`${baseUrl}/api/target/workspace-files/rewind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  })
+  assert.equal(response.status, 200, await response.clone().text())
+  const result = await response.json()
+  assert.equal(result.ok, true)
+  assert.equal(result.result.archivedFile, 'workspace-files-apply-run.json')
+  await assert.rejects(readFile(path.join(stateDir, 'workspace-files-apply-run.json')), { code: 'ENOENT' })
+  const archiveDir = path.join(stateDir, 'activation-resets', result.result.archiveName)
+  const archived = JSON.parse(await readFile(path.join(archiveDir, 'workspace-files-apply-run.json'), 'utf8'))
+  assert.equal(archived.appliedAt, '2027-01-01T05:37:33.775Z')
+  const metadata = JSON.parse(await readFile(path.join(archiveDir, 'reset.json'), 'utf8'))
+  assert.equal(metadata.schema, 'dsh-warm-standby/workspace-files-rewind@1')
+  const after = await (await fetch(`${baseUrl}/api/target/status`)).json()
+  assert.equal(after.flow.gates.stage06Started, false)
+  assert.equal(after.flow.gates.actions.sessionPreview.locked, false)
+  const progress = await (await fetch(`${baseUrl}/api/target/progress`)).json()
+  const operation = progress.operations.find(item => item.key === 'target-workspace-files-rewind')
+  assert.equal(operation.state, 'completed')
+  assert.equal(operation.result.archiveName, result.result.archiveName)
+
+  const recordFile = path.join(stateDir, 'workspace-files-apply-run.json')
+  await writeFile(recordFile, '{}', 'utf8')
+  await mirrorSourceRole(stateDir, {
+    ...createInitialRoleState('source'),
+    state: 'fenced',
+    activationId: 'activation-rewind-1',
+  })
+  const fenced = await fetch(`${baseUrl}/api/target/workspace-files/rewind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  })
+  assert.equal(fenced.status, 409)
+  assert.equal((await fenced.json()).error, 'workspace_files_rewind_source_not_active')
+
+  await mirrorSourceRole(stateDir, { ...createInitialRoleState('source'), generation: 2 })
+  const generationMismatch = await fetch(`${baseUrl}/api/target/workspace-files/rewind`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  })
+  assert.equal(generationMismatch.status, 409)
+  assert.equal((await generationMismatch.json()).error, 'workspace_files_rewind_generation_mismatch')
 })

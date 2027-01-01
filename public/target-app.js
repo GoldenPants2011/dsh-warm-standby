@@ -25,6 +25,9 @@ const state = {
   applyingWorkspaceFiles: false,
   workspaceApplyError: null,
   workspaceApplyResult: null,
+  rewindingWorkspaceRecord: false,
+  workspaceRewindError: null,
+  workspaceRewindResult: null,
   applyingDshData: false,
   dshDataApplyError: null,
   dshDataApplyResult: null,
@@ -682,6 +685,42 @@ async function applyWorkspaceFilesFromUi() {
     state.applyingWorkspaceFiles = false
     render()
   }
+}
+
+async function rewindWorkspaceRecordFromUi() {
+  if (state.rewindingWorkspaceRecord) return
+  if (!window.confirm('将把“已写入工作区文件、尚未写入 DSH 数据”的写入记录归档并返回准备阶段。\n\n不会删除激活备份或覆盖前备份，也不会自动恢复已经写入目标工作区的文件；重新同步并重新写入时会覆盖相应文件并再次备份。\n\n仅在源端仍是活动写者、目标端待命、目标 DSH 已停止时可用。确认继续？')) return
+  state.rewindingWorkspaceRecord = true
+  state.workspaceRewindError = null
+  state.workspaceRewindResult = null
+  render()
+  try {
+    const response = await fetch('/api/target/workspace-files/rewind', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `归档工作区写入记录失败（HTTP ${response.status}）。`)
+    }
+    state.workspaceRewindResult = payload?.result ?? null
+    state.workspaceApplyPlan = null
+    state.workspaceApplyResult = null
+    state.workspaceApplyError = null
+  } catch (error) {
+    state.workspaceRewindError = error?.message ?? String(error)
+  } finally {
+    state.rewindingWorkspaceRecord = false
+    render()
+  }
+  if (state.workspaceRewindResult) await loadStatus()
 }
 
 async function applyActivationDshDataFromUi() {
@@ -1746,10 +1785,19 @@ function renderActivationBackupCard(data) {
 function renderWorkspaceApplyCard() {
   const plan = state.workspaceApplyPlan
   const applyLock = targetStageActionLock('workspaceFilesApply')
+  const data = state.data
+  const canRewind = data?.applyRuns?.workspaceFiles === true
+    && data?.applyRuns?.activation !== true
+    && data?.roleState?.state === 'standby'
+    && data?.roleState?.owner === 'source'
+    && data?.sourceRole?.state === 'active'
+    && data?.sourceRole?.owner === 'source'
+    && data?.startupGuard?.state === 'dsh_stopped'
   const badges = []
   if (state.workspaceApplyPlanLoading) badges.push(badge('计算中', 'neutral'))
   else if (plan) badges.push(badge(plan.ok ? '写入计划就绪' : '写入计划有阻断', plan.ok ? 'success' : 'error'))
   else badges.push(badge('尚未计算', 'neutral'))
+  if (canRewind) badges.push(badge('可返回准备阶段', 'warn'))
   const body = []
   if (state.workspaceApplyPlanError) {
     body.push(h('p', { className: 'card-footnote' }, `计算失败：${state.workspaceApplyPlanError}`))
@@ -1818,6 +1866,35 @@ function renderWorkspaceApplyCard() {
     h('span', { className: 'muted small' }, '计算计划为只读；写入时会先备份将被覆盖的目标文件，写完逐文件校验，失败时回滚已写入项；已排除的工作区不参与写入，不删除目标目录中未列入源端清单的文件。'),
   ))
   body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标工作区文件，不写会话/附件/workspace.json，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已进入写栅栏并停止写入；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一完成工作区与 DSH 数据两步写入。'))
+  if (canRewind) {
+    body.push(h(
+      'div',
+      { className: 'alert alert-warn', role: 'status' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h(
+        'div',
+        { className: 'alert-body' },
+        h('strong', null, '只写入了目标工作区文件，尚未写入目标 DSH 数据'),
+        h('p', null, '如果源端文件或选择已经变化、需要在阶段锁下重新同步，可先归档这次工作区文件写入记录并返回准备阶段。归档不会恢复已经写入目标工作区的文件，也不会删除激活备份或覆盖前备份；重新写入时会再次备份被覆盖文件。'),
+      ),
+    ))
+    body.push(h(
+      'div',
+      { className: 'manifest-actions' },
+      h(
+        'button',
+        {
+          className: 'btn btn-danger',
+          type: 'button',
+          onClick: rewindWorkspaceRecordFromUi,
+          disabled: state.rewindingWorkspaceRecord,
+          title: '仅在源端仍活动、目标端待命、目标 DSH 已停止且尚未写入目标 DSH 数据时可用；移动写入记录到 activation-resets 归档，解除阶段锁但不恢复目标文件。',
+        },
+        state.rewindingWorkspaceRecord ? '正在归档…' : '归档写入记录并返回准备阶段',
+      ),
+      h('span', { className: 'muted small' }, '归档后源端重新同步、激活准备和两端自动同步可重新启用；自动同步只刷新目标暂存，不写目标活动工作区。重新写入目标工作区文件后需重新计算计划并完成预检。'),
+    ))
+  }
   if (state.workspaceApplyError) {
     body.push(h('p', { className: 'card-footnote' }, `写入目标工作区文件失败：${state.workspaceApplyError}`))
   }
@@ -1827,6 +1904,16 @@ function renderWorkspaceApplyCard() {
       'p',
       { className: 'card-footnote' },
       `已写入目标工作区文件：新增 ${result.addedFiles} 个 · 覆盖 ${result.overwrittenFiles} 个 · 不变 ${result.unchangedFiles} 个 · 写入 ${fmtBytes(result.bytesWritten)} · 覆盖备份 ${result.backupName}`,
+    ))
+  }
+  if (state.workspaceRewindError) {
+    body.push(h('p', { className: 'card-footnote' }, `归档工作区写入记录失败：${state.workspaceRewindError}`))
+  }
+  if (state.workspaceRewindResult) {
+    body.push(h(
+      'p',
+      { className: 'card-footnote' },
+      `已归档工作区写入记录 ${state.workspaceRewindResult.archiveName ?? '—'} 并返回准备阶段。目标工作区文件不会自动恢复；请在源端重新同步后重新计算并写入目标工作区文件。自动同步仅在两端开关都开启时刷新目标暂存，不写目标活动工作区。`,
     ))
   }
   return card(
@@ -2028,6 +2115,10 @@ function renderTargetStageLockBanner() {
   const message = gates.actions?.mappingEdit?.message
     ?? gates.actions?.profileInstall?.message
     ?? '目标端已进入写入或所有权翻转阶段，更早阶段的改动已锁定。'
+  const partialWorkspaceOnly = gates.writeStarted === true
+    && gates.dshApplied !== true
+    && gates.fenced !== true
+    && gates.targetActive !== true
   return h(
     'div',
     { className: 'alert alert-warn', role: 'status' },
@@ -2036,7 +2127,7 @@ function renderTargetStageLockBanner() {
       'div',
       { className: 'alert-body' },
       h('strong', null, '阶段锁已启用'),
-      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。`),
+      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。${partialWorkspaceOnly ? '当前只写入了目标工作区文件：如需重新同步源端变化，可在“写入目标工作区文件”卡片使用“归档写入记录并返回准备阶段”。' : ''}`),
     ),
   )
 }

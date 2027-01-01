@@ -504,7 +504,7 @@ export async function collectTargetPreflight({
       blockers.push(blocker(
         'workspace_files_not_synced',
         stagedWorkspaceFingerprint
-          ? '目标暂存的工作区文件与源端当前选择或文件内容不一致，请重新同步工作区文件到目标暂存。'
+          ? '目标暂存的工作区文件与源端当前选择或文件内容不一致，请在源端重新同步工作区文件到目标暂存；若更早阶段按钮已被阶段锁锁定，先在目标端执行“归档写入记录并返回准备阶段”（仅适用于已写工作区文件、尚未写 DSH 数据的状态）。自动同步只刷新目标暂存，不写目标活动工作区。'
           : '工作区文件尚未同步到目标暂存。',
         'target',
       ))

@@ -8,6 +8,7 @@ import { AutoSyncError, readAutoSyncConfig, writeAutoSyncConfig } from './auto-s
 import { BackupCleanupError, cleanupTargetBackups, inspectTargetBackups } from './backup-inventory.js'
 import { getActivityLogger } from './activity-log.js'
 import {
+  archiveWorkspaceFilesApplyRecord,
   applyWorkspaceFilePlan,
   buildWorkspaceFileApplyPlan,
   WorkspaceFilesApplyError,
@@ -194,6 +195,7 @@ export function createReceiverUiServer({
   roleStateStore = null,
   pathMappingStore = null,
   dshHome = null,
+  systemProbe = null,
   standbyPaths = null,
   progress = null,
   startupGuard = null,
@@ -279,6 +281,7 @@ export function createReceiverUiServer({
       const isStorageApi = url.pathname === '/api/target/storage'
       const isWorkspaceApplyPlanApi = url.pathname === '/api/target/workspace-files/plan'
       const isWorkspaceApplyApi = url.pathname === '/api/target/workspace-files/apply'
+      const isWorkspaceRewindApi = url.pathname === '/api/target/workspace-files/rewind'
       const isActivationApplyApi = url.pathname === '/api/target/activation/apply'
       const isAutoSyncApi = url.pathname === '/api/target/auto-sync'
       const isBackupsApi = url.pathname === '/api/target/backups'
@@ -291,6 +294,7 @@ export function createReceiverUiServer({
         || (isStorageApi && method === 'POST')
         || (isWorkspaceApplyPlanApi && method === 'POST')
         || (isWorkspaceApplyApi && method === 'POST')
+        || (isWorkspaceRewindApi && method === 'POST')
         || (isActivationApplyApi && method === 'POST')
         || (isAutoSyncApi && method === 'POST')
         || (isBackupCleanupApi && method === 'POST')
@@ -299,7 +303,7 @@ export function createReceiverUiServer({
           ? 'GET, PUT'
           : isAutoSyncApi
             ? 'GET, POST'
-            : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isActivationApplyApi || isBackupCleanupApi)
+            : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isWorkspaceRewindApi || isActivationApplyApi || isBackupCleanupApi)
               ? 'POST'
               : 'GET')
         sendJson(response, 405, {
@@ -318,12 +322,14 @@ export function createReceiverUiServer({
         ? '目标工作区文件写入计划接口只支持 POST。'
                       : isWorkspaceApplyApi
                         ? '应用工作区文件接口只支持 POST。'
-                        : isActivationApplyApi
-                          ? '应用目标 DSH 数据接口只支持 POST。'
-                          : isAutoSyncApi
-                            ? '目标端自动同步开关接口只支持 GET 与 POST。'
-                            : isBackupCleanupApi
-                              ? '备份清理接口只支持 POST。'
+                        : isWorkspaceRewindApi
+                          ? '归档工作区写入记录接口只支持 POST。'
+                          : isActivationApplyApi
+                            ? '应用目标 DSH 数据接口只支持 POST。'
+                            : isAutoSyncApi
+                              ? '目标端自动同步开关接口只支持 GET 与 POST。'
+                              : isBackupCleanupApi
+                                ? '备份清理接口只支持 POST。'
               : '目标端界面状态为只读视图。',
         })
         return
@@ -985,6 +991,94 @@ export function createReceiverUiServer({
           },
         })
         sendJson(response, 200, { ok: true, result: record })
+        return
+      }
+
+      if (isWorkspaceRewindApi && method === 'POST') {
+        const contentType = String(request.headers['content-type'] ?? '').toLowerCase()
+        if (!contentType.includes('application/json')) {
+          sendJson(response, 415, {
+            error: 'unsupported_media_type',
+            message: '归档工作区写入记录需要 application/json。',
+          })
+          return
+        }
+        let body
+        try {
+          const raw = await readRequestBody(request, 64 * 1024)
+          body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+        } catch {
+          sendJson(response, 400, { error: 'invalid_json', message: '归档工作区写入记录请求不是有效 JSON。' })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || body.confirm !== true) {
+          sendJson(response, 400, {
+            error: 'workspace_files_rewind_confirmation_required',
+            message: '归档工作区写入记录并返回准备阶段必须显式提交 confirm:true。',
+          })
+          return
+        }
+        const role = await roleStore.ensure()
+        if (role.state !== 'standby' || role.owner !== 'source') {
+          sendJson(response, 409, {
+            error: 'role_state_blocked',
+            message: '目标端当前不是待命角色，不能归档工作区写入记录。',
+          })
+          return
+        }
+        const sourceRole = await readSourceRoleMirror(stateDir)
+        if (!sourceRole || sourceRole.state !== 'active' || sourceRole.owner !== 'source') {
+          sendJson(response, 409, {
+            error: 'workspace_files_rewind_source_not_active',
+            message: '只有源端仍是活动写者、目标端仍待命时才能返回准备阶段；如已进入写栅栏或所有权翻转，请按当前阶段或正式恢复流程处理。',
+          })
+          return
+        }
+        if (sourceRole.generation !== role.generation) {
+          sendJson(response, 409, {
+            error: 'workspace_files_rewind_generation_mismatch',
+            message: '源端与目标端所有权代次不一致，不能仅归档工作区写入记录；请先核对并恢复双端角色一致性。',
+          })
+          return
+        }
+        const operation = operations.start('target-workspace-files-rewind', {
+          label: '归档工作区写入记录并返回准备阶段',
+          message: '归档工作区文件写入记录，解除阶段锁',
+          unit: 'steps',
+          total: null,
+        })
+        try {
+          const result = await archiveWorkspaceFilesApplyRecord({
+            stateDir,
+            confirm: true,
+            ...(systemProbe ? { probe: async () => systemProbe({}) } : {}),
+          })
+          await activityLog.action('workspace_files.rewind', '归档工作区写入记录并返回准备阶段', {
+            archiveName: result.archiveName,
+            archivedAt: result.archivedAt,
+            archivedFile: result.archivedFile,
+          })
+          operation.complete({
+            message: '已归档工作区写入记录，流程返回准备阶段',
+            result: {
+              archiveName: result.archiveName,
+              archivedAt: result.archivedAt,
+              archivedFile: result.archivedFile,
+            },
+          })
+          sendJson(response, 200, { ok: true, result })
+        } catch (error) {
+          operation.fail(error)
+          if (error instanceof WorkspaceFilesApplyError) {
+            await activityLog.action('workspace_files.rewind_failed', '归档工作区写入记录失败', {
+              code: error.code,
+              message: error.message,
+            }).catch(() => {})
+            sendJson(response, 409, { ok: false, error: error.code, message: error.message })
+            return
+          }
+          throw error
+        }
         return
       }
 

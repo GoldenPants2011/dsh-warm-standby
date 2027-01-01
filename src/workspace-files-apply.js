@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -345,4 +345,101 @@ export async function applyWorkspaceFilePlan({
   await writeFile(temporaryRecord, JSON.stringify(record, null, 2), 'utf8')
   await rename(temporaryRecord, recordFile)
   return record
+}
+
+/**
+ * Explicit recovery from a partial activation that only wrote workspace files.
+ * The apply record is archived (never deleted) so stage locks derived from it
+ * can clear and the operator can prepare again. Target workspace files are not
+ * restored; a later apply writes the newly staged files with overwrite backups.
+ */
+export async function archiveWorkspaceFilesApplyRecord({
+  stateDir,
+  confirm = false,
+  probe = probeTargetSystem,
+  now = new Date(),
+} = {}) {
+  if (confirm !== true) {
+    throw new WorkspaceFilesApplyError(
+      'workspace_files_rewind_confirmation_required',
+      '归档工作区写入记录并返回准备阶段需要显式确认（confirm:true）。',
+    )
+  }
+  if (typeof stateDir !== 'string' || !stateDir) {
+    throw new WorkspaceFilesApplyError('state_dir_missing', '接收端状态目录不可用。')
+  }
+  const base = path.resolve(stateDir)
+  const recordFile = path.join(base, 'workspace-files-apply-run.json')
+  try {
+    await stat(recordFile)
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new WorkspaceFilesApplyError(
+        'workspace_files_rewind_record_missing',
+        '当前没有工作区文件写入记录，不需要返回准备阶段。',
+      )
+    }
+    throw error
+  }
+  const activationRecord = path.join(base, 'activation-apply-run.json')
+  try {
+    await stat(activationRecord)
+    throw new WorkspaceFilesApplyError(
+      'workspace_files_rewind_activation_applied',
+      '目标 DSH 数据已经写入，不能仅归档工作区写入记录；请按当前阶段完成或使用正式回切流程。',
+    )
+  } catch (error) {
+    if (error instanceof WorkspaceFilesApplyError) throw error
+    if (error.code !== 'ENOENT') throw error
+  }
+  let probeResult
+  try {
+    probeResult = await probe({})
+  } catch (error) {
+    throw new WorkspaceFilesApplyError(
+      'workspace_files_rewind_probe_failed',
+      `无法确认目标端 DSH 是否停止：${error.message}`,
+      { cause: error },
+    )
+  }
+  if (probeResult?.dshProcessCount !== 0) {
+    throw new WorkspaceFilesApplyError(
+      'target_dsh_running',
+      probeResult?.dshProcessCount > 0
+        ? `目标端仍有 ${probeResult.dshProcessCount} 个 DSH 进程；归档写入记录前必须先停止 DSH。`
+        : '无法确认目标端 DSH 进程数，拒绝归档工作区写入记录。',
+    )
+  }
+  const archivedAt = now.toISOString()
+  const stamp = archivedAt.replace(/[:.]/g, '-')
+  const archiveDir = path.join(base, 'activation-resets', `${stamp}-${randomUUID().slice(0, 8)}`)
+  const archivedFile = path.join(archiveDir, 'workspace-files-apply-run.json')
+  await mkdir(archiveDir, { recursive: true })
+  await writeFile(
+    path.join(archiveDir, 'reset.json'),
+    JSON.stringify({
+      schema: 'dsh-warm-standby/workspace-files-rewind@1',
+      archivedAt,
+      archivedFile: 'workspace-files-apply-run.json',
+      reason: '仅归档工作区文件写入记录并返回准备阶段；不恢复已写入的目标工作区文件，不删除激活备份或覆盖前备份。',
+    }, null, 2),
+    'utf8',
+  )
+  try {
+    await rename(recordFile, archivedFile)
+  } catch (error) {
+    await rm(archiveDir, { recursive: true, force: true }).catch(() => {})
+    throw new WorkspaceFilesApplyError(
+      'workspace_files_rewind_archive_failed',
+      `归档工作区文件写入记录失败：${error.message}`,
+      { cause: error },
+    )
+  }
+  return {
+    schema: 'dsh-warm-standby/workspace-files-rewind-result@1',
+    archivedAt,
+    archiveName: path.basename(archiveDir),
+    archiveDir,
+    archivedFile: 'workspace-files-apply-run.json',
+  }
 }

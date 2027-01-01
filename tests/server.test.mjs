@@ -128,6 +128,7 @@ test('serves the standalone shell and a read-only environment API', async t => {
   assert.match(scriptText, /取消写栅栏（恢复活动源端）/)
   assert.match(scriptText, /已在写栅栏/)
   assert.match(scriptText, /阶段锁已启用/)
+  assert.match(scriptText, /归档写入记录并返回准备阶段/)
   assert.match(scriptText, /function stageActionLock/)
   assert.match(scriptText, /stageActionLock\('autoSync'\)/)
   assert.match(scriptText, /仅写入（未翻转所有权）/)

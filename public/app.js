@@ -551,6 +551,10 @@ function renderStageLockBanner() {
   const message = gates.actions?.mappingEdit?.message
     ?? gates.actions?.stagingSync?.message
     ?? '目标端已进入写入或所有权翻转阶段，更早阶段的改动已锁定。'
+  const partialWorkspaceOnly = gates.writeStarted === true
+    && gates.dshApplied !== true
+    && gates.fenced !== true
+    && gates.targetActive !== true
   return h(
     'div',
     { className: 'alert alert-warn', role: 'status' },
@@ -559,7 +563,7 @@ function renderStageLockBanner() {
       'div',
       { className: 'alert-body' },
       h('strong', null, '阶段锁已启用'),
-      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。`),
+      h('p', null, `${message} 只读查看、当前阶段动作与正式恢复入口不受影响。${partialWorkspaceOnly ? '当前只写入了目标工作区文件、尚未写入 DSH 数据：如需重新同步源端变化，请先在目标端“写入目标工作区文件”卡片执行“归档写入记录并返回准备阶段”。' : ''}`),
     ),
   )
 }
