@@ -2,7 +2,7 @@
 
 > 本文是暖备应用的功能、协议与实现细节参考。首次使用请先阅读 [README](../README.md)，部署与操作步骤见 [运维指南](OPERATIONS.md)，模块划分见 [架构说明](ARCHITECTURE.md)。
 
-本应用独立于 DSH 插件。当前版本为 **0.2.6 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、默认关闭的两端开关空闲自动同步，以及只告警不拦截的目标 DSH 启动安全闸门。应用不会自动启动目标 DSH。
+本应用独立于 DSH 插件。当前版本为 **0.2.7 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、写栅栏进入与取消、默认关闭的两端开关空闲自动同步，以及只告警不拦截的目标 DSH 启动安全闸门。应用不会自动启动目标 DSH。
 
 ## 当前已实现
 
@@ -142,7 +142,8 @@
   - 会话标题投影回填：完成会话/附件/`workspace.json` 切换后，从改写后的会话日志折叠 `session/title`、blank 与 lastPromptAt，并按 DSH 0.4.1 的 `session_projcache` v7 JSON 记录格式写入 `<目标 DSH 数据目录>/storages/session_projcache/sessions/<会话ID>.json`，使冷会话列表和侧栏显示真实标题而不是“未命名”。已有目标投影缓存先备份到 `activation-apply/<运行>/old/session-projcache`；缓存写入为 best-effort，不修改会话日志，失败不阻断已完成的数据切换。分叉会话必须能从日志的 `session/end-seed { inherited: true }` 标记确定继承边界，否则跳过缓存写入。
   - 标题投影维护 CLI：`node src/backfill-projections.js --confirm --dsh-home <目录>` 扫描持久化会话，只对缺失投影缓存的会话折叠标题与列表元数据，已有缓存不覆盖，要求 DSH 进程数为 0。
 - 所有权翻转（两端角色协议）：
-  - 源端 `POST /api/activation/fence`：要求存在未过期的激活确认；将源端角色写为 `fenced`（owner=source，同代次，activationId=确认 ID）；幂等。之后源端 `active` 检查会拒绝同步/预检等写入类操作。**该单步只修改本机源端角色，不向目标端发送请求、不写目标工作区/暂存、不翻转所有权**；目标端写入与所有权翻转由后续“单步：完成所有权翻转”或完整激活器执行。源端界面有“单步：进入写栅栏”按钮与明确提示。
+  - 源端 `POST /api/activation/fence`：要求存在未过期的激活确认；将源端角色写为 `fenced`（owner=source，同代次，activationId=确认 ID）；幂等。之后源端 `active` 检查会拒绝同步/预检等写入类操作。**该单步只修改本机源端角色，不向目标端发送请求、不写目标工作区/暂存、不翻转所有权**；目标端写入与所有权翻转由后续“单步：完成所有权翻转”或完整激活器执行。源端界面有“单步：进入写栅栏”按钮与明确提示；进入写栅栏后该按钮立即显示“已在写栅栏”并禁用，不再等到翻转完成后才失效。
+  - 源端 `POST /api/activation/cancel-fence`（JSON `{"confirm":true}`）：通用的“取消写栅栏（恢复活动源端）”。要求本机源端为 `fenced/owner=source` 且 activationId 非空；经加密链路 `activation-fence-cancel`（`/api/link/activation/cancel-fence`）由目标端实时核对：源端为写栅栏角色且 activationId/代次匹配、目标端为同代次 `standby/owner=source`、`evaluateRolePair` 通过、`readTargetFlowArtifacts` 显示没有 `workspace-files-apply-run.json` 与 `activation-apply-run.json` 写入记录、目标 DSH 进程数为 0（注入的 `systemProbe` 或 `probeTargetSystem`）。通过后源端清除 `activation-confirmation.json`、把本机写为 `active/owner=source`（代次不变、activationId 清空），并 best-effort 在匹配的激活运行记录上标注 `fenceCancelledAt`/`fenceCancelledReason=manual-cancel`、刷新目标端源角色镜像。任何检查失败源端保持写栅栏且不修改目标端；目标端已有写入记录返回 `activation_fence_cancel_target_applied`，目标 DSH 运行返回 `activation_fence_cancel_target_dsh_running`，目标非待命返回 `activation_fence_cancel_target_not_standby`。源端界面在写栅栏状态下显示“取消写栅栏（恢复活动源端）”，并提供明确确认提示与失败原因；已有目标写入记录（包括“仅写入”完成后）不能取消，应继续完成所有权翻转或走正式回切/恢复。
   - 源端 `POST /api/activation/claim`：要求源端已为该激活确认进入 fenced；先把源端写为 `fenced/owner=target/代次+1`，再通过加密链路调用目标端 `activation-claim`（`/api/link/activation/claim`）：目标端必须为 `standby/owner=source` 且代次等于源端当前代次、激活备份存在、`workspace-files-apply-run.json` 与 `activation-apply-run.json` 均存在且 schema 正确、目标 DSH 进程数为 0；通过后目标端写为 `active/owner=target/代次+1/activationId`。目标声明失败时源端恢复原 fenced/owner=source 状态，目标保持 standby，不产生双写者。源端界面有“完成所有权翻转”按钮（需源端 fenced 且已有确认）。
   - 成功后两端角色对满足 `evaluateRolePair`：源端 fenced/owner=target，目标端 active/owner=target，同代次。目标端仍不会自动启动 DSH；需要在目标交互式桌面启动目标 DSH。源端在此之后不应再运行 DSH 写入。
 - 角色回切（故障恢复，独立 CLI）：

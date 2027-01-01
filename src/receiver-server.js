@@ -43,6 +43,7 @@ const PURPOSE_BY_PATH = new Map([
   ['/api/link/activation-preflight', 'activation-preflight'],
   ['/api/link/activation/claim', 'activation-claim'],
   ['/api/link/activation/failback', 'activation-failback'],
+  ['/api/link/activation/cancel-fence', 'activation-fence-cancel'],
   ['/api/link/activation/apply-workspace-files', 'activation-workspace-apply'],
   ['/api/link/activation/apply-dsh-data', 'activation-dsh-apply'],
 ])
@@ -543,6 +544,83 @@ export function createReceiverServer({
             roleState: demoted.roleState,
             archiveName: demoted.archiveName,
             archivedFiles: demoted.archivedFiles,
+          }
+        } else if (purpose === 'activation-fence-cancel') {
+          const cancelPayload = parseJsonPayload(opened.plaintext)
+          if (cancelPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let targetRole
+          try {
+            targetRole = await roleStore.ensure()
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          }
+          const sourceRole = cancelPayload.sourceRole
+          if (!sourceRole || sourceRole.state !== 'fenced' || sourceRole.owner !== 'source' || !sourceRole.activationId) {
+            throw new ReceiverError(
+              'activation_fence_cancel_source_not_fenced',
+              '源端当前不在可取消的写栅栏状态。',
+            )
+          }
+          if (!Number.isInteger(cancelPayload.generation)
+            || cancelPayload.generation !== sourceRole.generation
+            || cancelPayload.generation !== targetRole.generation) {
+            throw new ReceiverError(
+              'activation_fence_cancel_generation_mismatch',
+              '两端代次不一致，不能取消源端写栅栏。',
+            )
+          }
+          if (cancelPayload.activationId !== sourceRole.activationId) {
+            throw new ReceiverError(
+              'activation_fence_cancel_activation_mismatch',
+              '取消写栅栏的激活标识与源端角色不一致。',
+            )
+          }
+          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
+            throw new ReceiverError(
+              'activation_fence_cancel_target_not_standby',
+              `目标端当前角色（${targetRole.state}，所有者 ${targetRole.owner}）不是待命角色，不能取消源端写栅栏。`,
+            )
+          }
+          const roleCheck = evaluateRolePair(sourceRole, targetRole)
+          if (!roleCheck.ok) {
+            const first = roleCheck.blockers?.[0]
+            throw new ReceiverError(
+              first?.code ?? 'activation_fence_cancel_role_check_failed',
+              first?.message ?? '两端角色校验未通过，不能取消源端写栅栏。',
+            )
+          }
+          const artifacts = await readTargetFlowArtifacts(stateDir)
+          if (artifacts.applyRuns?.workspaceFiles || artifacts.applyRuns?.activation) {
+            throw new ReceiverError(
+              'activation_fence_cancel_target_applied',
+              '目标端已有工作区文件或目标 DSH 数据写入记录，不能取消源端写栅栏；请继续完成所有权翻转，或走正式回切/恢复流程。',
+            )
+          }
+          let probeResult
+          try {
+            probeResult = await (systemProbe ?? probeTargetSystem)({ dshExecutable })
+          } catch (error) {
+            throw new ReceiverError(
+              'activation_fence_cancel_probe_failed',
+              `无法确认目标端 DSH 是否停止：${error.message}`,
+            )
+          }
+          if (!probeResult || probeResult.dshProcessCount !== 0) {
+            throw new ReceiverError(
+              'activation_fence_cancel_target_dsh_running',
+              probeResult?.dshProcessCount > 0
+                ? `目标端仍有 ${probeResult.dshProcessCount} 个 DSH 进程；必须先停止目标 DSH 才能取消源端写栅栏。`
+                : '无法确认目标端 DSH 进程数，拒绝取消源端写栅栏。',
+            )
+          }
+          payload = {
+            ok: true,
+            protocol: LINK_PROTOCOL_VERSION,
+            roleState: roleStateSummary(targetRole),
+            targetDshProcessCount: probeResult.dshProcessCount,
+            applyRuns: artifacts.applyRuns ?? { workspaceFiles: false, activation: false },
           }
         } else if (purpose === 'activation-workspace-apply' || purpose === 'activation-dsh-apply') {
           const applyPayload = parseJsonPayload(opened.plaintext)

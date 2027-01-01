@@ -123,6 +123,10 @@ test('serves the standalone shell and a read-only environment API', async t => {
   assert.match(scriptText, /api\/auto-sync/)
   assert.match(scriptText, /自动同步（空闲时增量推送）/)
   assert.match(scriptText, /两端开关都开启/)
+  assert.match(scriptText, /function cancelFence/)
+  assert.match(scriptText, /api\/activation\/cancel-fence/)
+  assert.match(scriptText, /取消写栅栏（恢复活动源端）/)
+  assert.match(scriptText, /已在写栅栏/)
   assert.match(scriptText, /仅写入（未翻转所有权）/)
   assert.match(scriptText, /phase-jump/)
   assert.match(scriptText, /back-to-top/)
@@ -362,4 +366,25 @@ test('auto-sync API defaults to disabled and persists validated settings', async
   const unconfiguredRun = await fetch(`${fixture.baseUrl}/api/auto-sync/run`, { method: 'POST' })
   assert.equal(unconfiguredRun.status, 409)
   assert.equal((await unconfiguredRun.json()).error, 'staging_not_configured')
+})
+
+test('fence cancel API is POST-only, requires explicit confirmation and a configured peer', async t => {
+  const fixture = await createReadyFixture(t)
+  const get = await fetch(`${fixture.baseUrl}/api/activation/cancel-fence`)
+  assert.equal(get.status, 405)
+  assert.equal(get.headers.get('allow'), 'POST')
+  const missing = await fetch(`${fixture.baseUrl}/api/activation/cancel-fence`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(missing.status, 400)
+  assert.equal((await missing.json()).error, 'activation_fence_cancel_confirmation_required')
+  const unconfigured = await fetch(`${fixture.baseUrl}/api/activation/cancel-fence`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  })
+  assert.equal(unconfigured.status, 409)
+  assert.equal((await unconfigured.json()).error, 'activation_not_configured')
 })

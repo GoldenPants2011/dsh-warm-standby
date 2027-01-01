@@ -63,6 +63,9 @@ const state = {
   activationReleasing: false,
   activationReleaseError: null,
   activationReleaseResult: null,
+  activationCancelling: false,
+  activationCancelError: null,
+  activationCancelResult: null,
   preflight: null,
   preflightLoading: false,
   preflightError: null,
@@ -521,6 +524,7 @@ function isBusy() {
     || state.activationExecuting
     || state.activationWritingOnly
     || state.activationReleasing
+    || state.activationCancelling
     || state.preflightLoading
 }
 
@@ -1265,6 +1269,40 @@ async function loadActivationRun() {
     const payload = await response.json().catch(() => null)
     state.activationRun = payload?.run ?? null
   } catch {}
+}
+
+async function cancelFence() {
+  if (isBusy()) return
+  if (!window.confirm('取消写栅栏将把本机源端恢复为 active/owner=source（代次不变、activationId 清空），并使当前激活确认失效。\n\n仅当目标端仍为同代次待命、目标 DSH 已停止，且目标端没有工作区文件或目标 DSH 数据写入记录时可用；不会修改目标端数据或所有权。\n\n继续？')) return
+  state.activationCancelling = true
+  state.activationCancelError = null
+  state.activationCancelResult = null
+  render()
+  try {
+    const response = await fetch('/api/activation/cancel-fence', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) throw new Error(payload?.message ?? `取消写栅栏失败（HTTP ${response.status}）。`)
+    state.activationCancelResult = payload
+  } catch (error) {
+    state.activationCancelError = error?.message ?? String(error)
+  } finally {
+    state.activationCancelling = false
+    render()
+  }
+  await loadStagingStatus()
+  await loadActivationConfirmation()
+  await loadActivationRun()
+  render()
 }
 
 async function releaseFailedFence() {
@@ -3178,6 +3216,8 @@ function renderExecutorCard() {
     && local?.generation === target?.generation
     && run?.activationId === local?.activationId
   const activationCompleted = local?.owner === 'target' || target?.owner === 'target' || target?.state === 'active'
+  const fenceActive = local?.state === 'fenced' && local?.owner === 'source'
+  const cancelFenceEligible = fenceActive && !activationCompleted
   const badges = []
   if (local) {
     badges.push(badge(
@@ -3210,6 +3250,7 @@ function renderExecutorCard() {
     kv('不会自动做', '界面执行器不会停止源端 DSH，也不会启动目标 DSH；不会删除目标目录中未列入源端清单的文件；旧数据保留在激活备份与 activation-apply 目录'),
     kv('仅写入（不翻转）', '执行写栅栏、目标工作区文件写入与目标 DSH 数据写入后停止；目标端保持待命，源端保持 fenced/owner=source；之后可再点“单步：完成所有权翻转”'),
     kv('单步写栅栏', '只修改本机源端角色为 fenced/owner=source，不写对端、不翻转所有权；目标写入与翻转由后续单步或完整激活器执行'),
+    kv('取消写栅栏', '仅当目标端同代次待命、目标 DSH 已停止且无工作区/DSH 激活写入记录时可用；恢复源端 active/owner=source、代次不变，清空当前激活确认，不修改目标端。'),
   ))
   body.push(h(
     'div',
@@ -3246,12 +3287,14 @@ function renderExecutorCard() {
         className: 'btn',
         type: 'button',
         onClick: fenceActivation,
-        disabled: isBusy() || !state.activationConfirmationValid || activationCompleted,
+        disabled: isBusy() || !state.activationConfirmationValid || activationCompleted || fenceActive,
         title: activationCompleted
           ? '所有权已交给目标端'
-          : (!state.activationConfirmationValid ? '需要有效的激活确认' : '仅进入写栅栏'),
+          : fenceActive
+            ? '源端已处于写栅栏；如需退出请使用“取消写栅栏（恢复活动源端）”'
+            : (!state.activationConfirmationValid ? '需要有效的激活确认' : '仅进入写栅栏'),
       },
-      state.activationFencing ? '正在进入写栅栏…' : '单步：进入写栅栏',
+      state.activationFencing ? '正在进入写栅栏…' : fenceActive ? '已在写栅栏' : '单步：进入写栅栏',
     ),
     h(
       'button',
@@ -3266,6 +3309,19 @@ function renderExecutorCard() {
       },
       state.activationClaiming ? '正在完成所有权翻转…' : '单步：完成所有权翻转',
     ),
+    cancelFenceEligible && !releaseEligible
+      ? h(
+          'button',
+          {
+            className: 'btn',
+            type: 'button',
+            onClick: cancelFence,
+            disabled: isBusy(),
+            title: '仅当目标端仍为同代次待命、目标 DSH 已停止，且目标端没有工作区文件或目标 DSH 数据写入记录时可用；恢复源端为 active/owner=source、代次不变，清空激活确认且不修改目标端。',
+          },
+          state.activationCancelling ? '正在取消写栅栏…' : '取消写栅栏（恢复活动源端）',
+        )
+      : null,
     releaseEligible && !activationCompleted
       ? h(
           'button',
@@ -3336,6 +3392,13 @@ function renderExecutorCard() {
   if (state.activationReleaseResult) {
     const released = state.activationReleaseResult
     body.push(h('p', { className: 'card-footnote' }, `已解除源端写栅栏：源端 ${released.roleState?.state}/${released.roleState?.owner} · 代次 ${released.roleState?.generation}。目标端未被修改。可以重新执行激活前准备。`))
+  }
+  if (state.activationCancelError) {
+    body.push(h('p', { className: 'card-footnote' }, `取消写栅栏失败：${state.activationCancelError}`))
+  }
+  if (state.activationCancelResult) {
+    const cancelled = state.activationCancelResult
+    body.push(h('p', { className: 'card-footnote' }, `已取消写栅栏：源端 ${cancelled.roleState?.state}/${cancelled.roleState?.owner} · 代次 ${cancelled.roleState?.generation}；当前激活确认已清除，请重新执行激活前准备。目标端未被修改。`))
   }
   return card(
     {

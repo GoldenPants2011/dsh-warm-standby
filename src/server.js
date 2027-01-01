@@ -11,6 +11,7 @@ import {
 } from './activation-confirmation.js'
 import {
   ActivationRunError,
+  cancelSourceFence,
   readActivationRun,
   releaseFailedSourceFence,
   runSourceActivation,
@@ -443,12 +444,14 @@ export function createStandbyServer({
       const isActivationClaimRoute = url.pathname === '/api/activation/claim'
       const isActivationExecuteRoute = url.pathname === '/api/activation/execute'
       const isActivationReleaseFenceRoute = url.pathname === '/api/activation/release-fence'
+      const isActivationCancelFenceRoute = url.pathname === '/api/activation/cancel-fence'
       const isAutoSyncRoute = url.pathname === '/api/auto-sync'
       const isAutoSyncRunRoute = url.pathname === '/api/auto-sync/run'
       const method = request.method ?? 'GET'
       const isPostOnlyRoute = isStagingSyncRoute || isProfileSyncRoute || isWorkspacePlanRoute
         || isWorkspaceSyncRoute || isActivationPrepareRoute || isActivationFenceRoute
         || isActivationClaimRoute || isActivationExecuteRoute || isActivationReleaseFenceRoute
+        || isActivationCancelFenceRoute
       const methodAllowed = (method === 'GET' && !isPostOnlyRoute && !isAutoSyncRunRoute)
         || (isBaselineRoute && (method === 'POST' || method === 'DELETE'))
         || (isPostOnlyRoute && method === 'POST')
@@ -1294,6 +1297,63 @@ export function createStandbyServer({
         } catch (error) {
           if (error instanceof ActivationRunError || error instanceof LinkError) {
             await activityLog.action('activation.fence_release_failed', '解除源端写栅栏失败', {
+              code: error.code,
+              message: error.message,
+            })
+            sendJson(response, 409, { ok: false, error: error.code, message: error.message })
+          } else {
+            throw error
+          }
+        }
+        return
+      }
+      if (url.pathname === '/api/activation/cancel-fence') {
+        let body
+        try {
+          const raw = await readRequestBody(request)
+          body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+        } catch {
+          sendJson(response, 400, { error: 'invalid_json', message: '取消源端写栅栏请求不是有效 JSON。' })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || body.confirm !== true) {
+          sendJson(response, 400, {
+            error: 'activation_fence_cancel_confirmation_required',
+            message: '取消源端写栅栏必须显式提交 confirm:true。',
+          })
+          return
+        }
+        if (activationRunInFlight || activationPrepareInFlight) {
+          sendJson(response, 409, {
+            error: 'activation_run_in_progress',
+            message: '已有激活操作正在运行，请等待其完成。',
+          })
+          return
+        }
+        const config = peerConfig()
+        if (!config.configured) {
+          sendJson(response, 409, { error: 'activation_not_configured', message: '尚未配置目标接收端或连接密钥。' })
+          return
+        }
+        try {
+          const client = await createPeerClient(config)
+          const result = await cancelSourceFence({
+            stateDir: effectiveStateDir,
+            roleStore,
+            client,
+            confirm: true,
+          })
+          await activityLog.action('activation.fence_cancelled', '取消源端写栅栏（恢复活动源端）', {
+            previousActivationId: result.previousActivationId,
+            generation: result.roleState.generation,
+            targetRole: result.targetRole?.state ?? null,
+            targetDshProcessCount: result.targetDshProcessCount ?? null,
+            confirmationCleared: result.confirmationCleared === true,
+          })
+          sendJson(response, 200, { ok: true, ...result })
+        } catch (error) {
+          if (error instanceof ActivationRunError || error instanceof LinkError) {
+            await activityLog.action('activation.fence_cancel_failed', '取消源端写栅栏失败', {
               code: error.code,
               message: error.message,
             })

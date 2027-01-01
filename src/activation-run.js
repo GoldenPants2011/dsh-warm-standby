@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { open, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { getActivationConfirmationStatus } from './activation-confirmation.js'
+import { clearActivationConfirmation, getActivationConfirmationStatus } from './activation-confirmation.js'
 import { probeTargetSystem } from './activation-preflight.js'
 import { completeSourceOwnership, fenceSourceOwnership } from './role-flip.js'
 import { roleStateSummary } from './role-state.js'
@@ -542,6 +542,98 @@ export async function runSourceActivation({
  * standby writer. This restores the pre-fence active source role without
  * touching target data or ownership.
  */
+/**
+ * Cancel a source-only write fence and return this source to the active writer.
+ * The target must still be same-generation standby, its DSH must be stopped,
+ * and it must not have any workspace/DSH activation apply record. The current
+ * activation confirmation is cleared so a new prepare is required.
+ */
+export async function cancelSourceFence({
+  stateDir,
+  roleStore,
+  client,
+  confirm = false,
+  now = new Date(),
+} = {}) {
+  if (confirm !== true) {
+    throw new ActivationRunError(
+      'activation_fence_cancel_confirmation_required',
+      '取消源端写栅栏必须显式提交 confirm:true。',
+    )
+  }
+  if (typeof stateDir !== 'string' || !stateDir || !roleStore || !client) {
+    throw new ActivationRunError('activation_fence_cancel_unavailable', '取消源端写栅栏所需的环境不可用。')
+  }
+  const role = await roleStore.ensure()
+  if (role.state !== 'fenced' || role.owner !== 'source' || !role.activationId) {
+    throw new ActivationRunError(
+      'activation_fence_cancel_not_fenced',
+      `源端当前角色（${role.state}/${role.owner}）不在可取消的写栅栏状态。`,
+    )
+  }
+  let response
+  try {
+    response = await client.activationFenceCancel({
+      sourceRole: roleStateSummary(role),
+      activationId: role.activationId,
+      generation: role.generation,
+    })
+  } catch (error) {
+    if (error instanceof ActivationRunError) throw error
+    throw new ActivationRunError(
+      error?.code ?? 'activation_fence_cancel_target_check_failed',
+      error?.message ?? '无法确认目标端状态，取消写栅栏已中止。',
+      { cause: error },
+    )
+  }
+  const targetRole = response?.roleState ?? null
+  if (!targetRole
+    || targetRole.state !== 'standby'
+    || targetRole.owner !== 'source'
+    || targetRole.generation !== role.generation) {
+    throw new ActivationRunError(
+      'activation_fence_cancel_unexpected_target_state',
+      '目标端返回了意外的角色状态，取消写栅栏已中止。',
+    )
+  }
+  await clearActivationConfirmation(stateDir)
+  const cancelledAt = toIso(now)
+  const updated = await roleStore.write({
+    ...role,
+    state: 'active',
+    owner: 'source',
+    generation: role.generation,
+    activationId: null,
+    updatedAt: cancelledAt,
+  })
+  try {
+    const run = await readActivationRun(stateDir)
+    if (run && run.activationId && run.activationId === role.activationId) {
+      await persistRun(stateDir, {
+        ...run,
+        fenceCancelledAt: cancelledAt,
+        fenceCancelledReason: 'manual-cancel',
+        fenceCancelledActivationId: role.activationId,
+      })
+    }
+  } catch {
+    // Cancelling the fence is already complete; run annotation is best-effort.
+  }
+  try {
+    await client.ping({ sourceRole: roleStateSummary(updated) })
+  } catch {
+    // The next status/heartbeat refresh will update the target's source mirror.
+  }
+  return {
+    roleState: roleStateSummary(updated),
+    previousActivationId: role.activationId,
+    targetRole: roleStateSummary(targetRole),
+    targetDshProcessCount: response?.targetDshProcessCount ?? null,
+    fenceCancelledAt: cancelledAt,
+    confirmationCleared: true,
+  }
+}
+
 export async function releaseFailedSourceFence({
   stateDir,
   roleStore,

@@ -139,6 +139,16 @@ export class LinkClient {
     })
   }
 
+  async activationFenceCancel({ sourceRole, activationId, generation } = {}) {
+    return this.request('activation-fence-cancel', 'activation/cancel-fence', {
+      protocol: LINK_PROTOCOL,
+      confirm: true,
+      sourceRole,
+      activationId,
+      generation,
+    })
+  }
+
   async activationApplyWorkspaceFiles({ activationId, generation, sourceRole } = {}) {
     return this.request('activation-workspace-apply', 'activation/apply-workspace-files', {
       protocol: LINK_PROTOCOL,

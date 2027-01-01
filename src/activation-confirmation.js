@@ -99,3 +99,10 @@ export async function getActivationConfirmationStatus(stateDir, now = new Date()
     expired: Boolean(record) && isActivationConfirmationExpired(record, now),
   }
 }
+
+/** Make any pending activation confirmation unusable after a fence cancel. */
+export async function clearActivationConfirmation(stateDir) {
+  if (typeof stateDir !== 'string' || !stateDir) return false
+  await rm(confirmationPath(stateDir), { force: true })
+  return true
+}
