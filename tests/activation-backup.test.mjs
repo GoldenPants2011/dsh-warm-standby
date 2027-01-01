@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -83,4 +83,35 @@ test('activation backup refuses a running target DSH and missing target data', a
     }),
     error => error instanceof ActivationBackupError && error.code === 'target_dsh_home_missing',
   )
+})
+
+test('activation backup skips symbolic links and Windows directory junctions', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-activation-backup-links-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dshHome = await createTargetDsh(root)
+  const linkedTarget = path.join(root, 'linked-plugin')
+  await mkdir(linkedTarget, { recursive: true })
+  await writeFile(path.join(linkedTarget, 'index.js'), 'linked plugin\n')
+  const link = path.join(dshHome, 'profiles', 'desktop', 'node_modules', '@local', 'dsh-lan-migration')
+  await mkdir(path.dirname(link), { recursive: true })
+  try {
+    await symlink(linkedTarget, link, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'UNKNOWN', 'ENOTSUP'].includes(error.code)) {
+      t.skip(`cannot create directory link on this platform: ${error.code}`)
+      return
+    }
+    throw error
+  }
+  const stateDir = path.join(root, 'receiver-state')
+  const record = await createActivationBackup({
+    stateDir,
+    dshHome,
+    probe: async () => ({ dshProcessCount: 0 }),
+    now: new Date('2026-01-02T03:04:05.000Z'),
+  })
+  assert.equal(record.summary.profile.files, 3)
+  assert.ok(record.excluded.includes('symlinks-and-junctions'))
+  const backupDir = path.join(stateDir, 'activation-backups', record.backupName)
+  await assert.rejects(stat(path.join(backupDir, 'profiles', 'desktop', 'node_modules', '@local', 'dsh-lan-migration')), { code: 'ENOENT' })
 })

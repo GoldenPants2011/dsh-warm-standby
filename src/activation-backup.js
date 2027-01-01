@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile, copyFile } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { probeTargetSystem } from './process-probe.js'
 
 export const ACTIVATION_BACKUP_SCHEMA = 'dsh-warm-standby/activation-backup@1'
@@ -20,9 +21,14 @@ function recordPath(stateDir) {
 
 const SENSITIVE_NAME_PATTERN = /^\.credentials(\.|$)|^\.env($|\.)|^cookies$/i
 
-function backupFilter(source) {
+async function backupFilter(source) {
   const name = path.basename(source)
-  return !SENSITIVE_NAME_PATTERN.test(name)
+  if (SENSITIVE_NAME_PATTERN.test(name)) return false
+  // Never recreate symlinks or Windows directory junctions in the backup:
+  // copying them may require privileges (EPERM) and can point outside the
+  // backed-up tree. The backup summary already excludes them as well.
+  const info = await lstat(source).catch(() => null)
+  return Boolean(info) && !info.isSymbolicLink()
 }
 
 async function measureTree(root) {
@@ -160,11 +166,11 @@ export async function createActivationBackup({
     backupName,
     profileName,
     summary: { ...summary, totalFiles, totalBytes },
-    excluded: ['credentials', 'login-state', 'cookies', 'dotenv-files'],
-    note: '仅备份激活会替换的目标活动 DSH 数据；不包含凭据、Cookie 与 .env 文件。',
+    excluded: ['credentials', 'login-state', 'cookies', 'dotenv-files', 'symlinks-and-junctions'],
+    note: '仅备份激活会替换的目标活动 DSH 数据；不包含凭据、Cookie、.env 文件以及符号链接/目录联接。',
   }
   const temporary = `${recordPath(stateDir)}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporary, JSON.stringify(record, null, 2), 'utf8')
-  await rename(temporary, recordPath(stateDir))
+  await replaceFileWithRetry(temporary, recordPath(stateDir))
   return record
 }

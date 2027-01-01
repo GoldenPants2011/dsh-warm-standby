@@ -2,6 +2,14 @@
 
 本项目遵循语义化版本；当前处于 0.3.x 预览阶段，行为与内部格式仍可能变化。
 
+## 0.4.2 - 尚未发布
+
+### 修复激活备份遇到目录联接失败
+
+- 修复目标端 active 提升待命端时，待命端在创建激活前备份阶段因 Profile 中本地插件目录联接（`node_modules/dsh-lan-migration`、`node_modules/@local/dsh-lan-migration`）而报 `EPERM: operation not permitted, symlink ...` 的问题。`activation-backup` 的复制过滤器现在会跳过符号链接和 Windows 目录联接，备份摘要与 `excluded` 列表也明确记录该排除项。
+- 新增 Windows junction 回归测试；备份记录写入改用可重试的原子替换，避免短暂文件占用造成失败。
+- 版本号 0.4.2；文档与测试同步更新。
+
 ## 0.4.1 - 尚未发布
 
 ### 修复交付物路径映射
