@@ -433,7 +433,9 @@ export function createNodeConsole({
   async function performAutoSync({ parts = [], reason = 'idle' } = {}) {
     const local = await requireLocalActive({ noHandover: true })
     const operation = operations.start('auto-sync', {
-      label: reason === 'manual' ? '手动触发自动同步' : '自动同步到待命端快照',
+      label: reason === 'manual'
+        ? '手动运行自动同步（DSH + 工作区）'
+        : '自动同步（DSH + 工作区 → 待命端快照）',
       message: '生成活动节点清单（会话/附件/工作区）',
       unit: 'steps',
       total: 5,
@@ -751,7 +753,7 @@ export function createNodeConsole({
         }
         if (pathname === '/api/staging/sync') {
           if (stagingSyncInFlight) throw Object.assign(new Error('DSH 快照同步正在进行。'), { code: 'staging_sync_busy', statusCode: 409 })
-          const operation = operations.start('staging-sync', { label: '推送 DSH 快照到待命端', message: '准备活动节点清单', unit: 'steps', total: 4 })
+          const operation = operations.start('staging-sync', { label: '手动同步 DSH 快照到待命端', message: '准备活动节点清单', unit: 'steps', total: 4 })
           stagingSyncInFlight = performStagingSync({ local, onProgress: patch => operation.update(patch) })
           try {
             const { result } = await stagingSyncInFlight
@@ -779,7 +781,7 @@ export function createNodeConsole({
           }
         } else {
           if (profileSyncInFlight) throw Object.assign(new Error('Profile 同步正在进行。'), { code: 'profile_sync_busy', statusCode: 409 })
-          const operation = operations.start('profile-sync', { label: '推送 Profile 快照到待命端', message: '准备 Profile 清单', unit: 'bytes', total: null })
+          const operation = operations.start('profile-sync', { label: '手动同步 Profile 快照到待命端', message: '准备 Profile 清单', unit: 'bytes', total: null })
           profileSyncInFlight = performProfileSync({ local, onProgress: patch => operation.update(patch) })
           try {
             const result = await profileSyncInFlight
@@ -838,7 +840,7 @@ export function createNodeConsole({
           }
         } else {
           if (workspaceSyncInFlight) throw Object.assign(new Error('工作区文件同步正在进行。'), { code: 'workspace_sync_busy', statusCode: 409 })
-          const operation = operations.start('workspace-sync', { label: '推送工作区文件到待命端快照', message: '准备活动节点清单与工作区文件清单', unit: 'steps', total: 4 })
+          const operation = operations.start('workspace-sync', { label: '手动同步工作区快照到待命端', message: '准备活动节点清单与工作区文件清单', unit: 'steps', total: 4 })
           workspaceSyncInFlight = performWorkspaceSync({ local, manifest, onProgress: patch => operation.update(patch) })
           try {
             const result = await workspaceSyncInFlight

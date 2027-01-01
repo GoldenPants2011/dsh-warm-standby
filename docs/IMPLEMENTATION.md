@@ -1,6 +1,6 @@
 # 实现细节
 
-当前版本 **0.3.0 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
+当前版本 **0.3.1 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 运行时入口
 
@@ -41,6 +41,8 @@
 所有控制接口先经 `requireLocalActive`：只有 `activeNodeId === nodeId` 的节点可执行；待命节点返回 `node_not_active`。`/api/status` 聚合本机关系、对端关系/快照/刷新/待命端 guard、本机 guard、自动同步、选择项、最终同步记录与阻塞项。`canControl` 仅在 active、无提升意图且双端关系校验通过时为 true。
 
 旧 `/api/baseline`、`/api/delta`、`/api/activation/*`、`/api/target/*` 端点已移除。控制台静态入口只提供新页面（`index.html` + `console.js`）。
+
+前端显示约定：自动同步是包含 DSH 与工作区的聚合任务，手动单类同步按钮明确标注“手动”，两者互斥；字节类进度按 KB/MB/GB 显示；刷新状态直接写出对应按钮名称（工作区文件/DSH 数据/Profile）；路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
 
 ## 加密接收代理（`receiver-server.js`）
 

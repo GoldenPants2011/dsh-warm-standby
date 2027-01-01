@@ -1830,3 +1830,60 @@ textarea {
 .console-log-line:first-child {
   border-top: none;
 }
+
+/* ---- console highlight, collapse and progress results ---- */
+.alert-success {
+  border-color: var(--success-border);
+  background: var(--brand-soft);
+}
+
+.alert-success .alert-icon {
+  color: var(--brand-strong);
+}
+
+.console-collapse {
+  margin-top: 8px;
+}
+
+.console-collapse > summary {
+  cursor: pointer;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+  list-style-position: inside;
+}
+
+.console-collapse > summary:hover {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+}
+
+.console-collapse[open] > summary {
+  margin-bottom: 8px;
+}
+
+.console-progress-item.is-completed {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  border-left: 3px solid var(--brand);
+  border-radius: 0 8px 8px 0;
+  background: var(--brand-soft);
+}
+
+.console-progress-item.is-failed {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--error-border);
+  border-left: 3px solid var(--error);
+  border-radius: 0 8px 8px 0;
+  background: var(--error-soft);
+}
+
+.console-progress-item.is-completed .console-progress-head strong {
+  color: var(--text);
+}

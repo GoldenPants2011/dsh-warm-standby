@@ -17,6 +17,8 @@ const state = {
   cleanupAck: false,
   mappingDraft: null,
   mappingDirty: false,
+  mappingOpen: false,
+  logsOpen: false,
   envInfo: null,
   manifestInfo: null,
   manifestError: null,
@@ -52,6 +54,7 @@ function h(tag, props = {}, ...children) {
     else if (key === 'text') element.textContent = value
     else if (key === 'onClick') element.addEventListener('click', value)
     else if (key === 'onInput' || key === 'onChange') element.addEventListener(key === 'onInput' ? 'input' : 'change', value)
+    else if (key === 'onToggle') element.addEventListener('toggle', value)
     else if (key === 'disabled') element.disabled = Boolean(value)
     else if (key === 'checked') element.checked = Boolean(value)
     else if (key === 'value') element.value = value ?? ''
@@ -70,8 +73,23 @@ function badge(text, tone = 'neutral', title) {
   return h('span', { className: `badge badge-${tone}`, title }, text)
 }
 
-function kv(label, value) {
-  return h('div', { className: 'kv-row' }, h('span', { className: 'kv-label' }, label), h('div', { className: 'kv-value' }, value))
+const HIGHLIGHT_LABELS = new Set([
+  '检测时间', '最近检测', '最近保存', '最近备份', '暂存时间', '生成时间', '有效期',
+  '最近同步', '最近成功同步', '盘点范围', '默认纳入', '新增', '覆盖', '保持不变', '缺失对象',
+  '活动节点', '关系 epoch', '双端校验', '对端关系', '本机 DSH', '待命端 DSH',
+  'DSH 快照', '工作区文件快照', 'Profile 快照', '刷新状态', '当前快照刷新状态',
+  '工作区文件', 'DSH 数据', 'Profile', '最终同步', '待命端刷新',
+  '已纳入文件', '可选目录', '可清理候选', '会话', '工作区', '清单',
+])
+
+function kv(label, value, { highlight = null } = {}) {
+  const shouldHighlight = highlight === null ? HIGHLIGHT_LABELS.has(String(label)) : highlight
+  return h(
+    'div',
+    { className: `kv-row${shouldHighlight ? ' kv-highlight' : ''}` },
+    h('span', { className: 'kv-label' }, label),
+    h('div', { className: 'kv-value' }, value),
+  )
 }
 
 function card({ title, badges = [], note = null, className = '' }, ...body) {
@@ -98,7 +116,7 @@ function alertBox(tone, title, lines = []) {
   return h(
     'div',
     { className: `alert alert-${tone}`, role: tone === 'error' ? 'alert' : 'status' },
-    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, tone === 'error' ? '!' : 'i'),
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, tone === 'error' ? '!' : tone === 'success' ? '✓' : 'i'),
     h(
       'div',
       { className: 'alert-body' },
@@ -146,6 +164,22 @@ function excludedWorkspaceIds() {
 
 function selectedOptionals() {
   return [...(state.planSelected ?? new Set())]
+}
+
+function refreshPartRows(refresh) {
+  if (!refresh) return [kv('刷新状态', '尚未调用刷新接口')]
+  return [
+    kv('刷新状态', refresh.fresh ? '已刷新到最新快照' : '尚未全部刷新'),
+    kv('工作区文件', refresh.parts.workspaceFiles
+      ? '已刷新到当前快照'
+      : '需刷新 → 点击「刷新待命端工作区文件」'),
+    kv('DSH 数据', refresh.parts.dshData
+      ? '已刷新到当前快照'
+      : '需刷新 → 点击「刷新待命端 DSH 数据」'),
+    kv('Profile', refresh.parts.profile
+      ? '无需刷新，或已随 DSH 数据刷新安装'
+      : '需刷新 → 点击「刷新待命端 DSH 数据」（会同时安装 Profile）'),
+  ]
 }
 
 function initMappingDraft(force = false) {
@@ -276,10 +310,18 @@ function renderProgress() {
     ...operations.map(operation => {
       const total = Number.isFinite(operation.total) ? operation.total : null
       const completed = Number.isFinite(operation.completed) ? operation.completed : null
-      const progressText = total && completed !== null ? `${numberFormatter.format(completed)} / ${numberFormatter.format(total)} ${operation.unit ?? ''}` : null
+      let progressText = null
+      if (operation.unit === 'bytes') {
+        if (total && completed !== null) progressText = `${fmtBytes(completed)} / ${fmtBytes(total)}`
+        else if (completed !== null) progressText = fmtBytes(completed)
+        else if (total) progressText = fmtBytes(total)
+      } else if (total && completed !== null) {
+        progressText = `${numberFormatter.format(completed)} / ${numberFormatter.format(total)} ${operation.unit ?? ''}`
+      }
+      const stateClass = operation.state === 'completed' ? ' is-completed' : operation.state === 'failed' ? ' is-failed' : ''
       return h(
         'div',
-        { className: 'console-progress-item' },
+        { className: `console-progress-item${stateClass}` },
         h('div', { className: 'console-progress-head' },
           h('strong', null, operation.label ?? operation.key ?? '操作'),
           h('span', { className: `tag tag-${operation.state === 'failed' ? 'error' : operation.state === 'completed' ? 'success' : 'neutral'}` }, operation.state ?? 'running')),
@@ -292,7 +334,12 @@ function renderProgress() {
 
 function renderAlerts(status) {
   const nodes = []
-  if (state.notice) nodes.push(alertBox(state.notice.tone === 'error' ? 'error' : 'warn', state.notice.text))
+  if (state.notice) {
+    nodes.push(alertBox(
+      state.notice.tone === 'error' ? 'error' : state.notice.tone === 'success' ? 'success' : 'warn',
+      state.notice.text,
+    ))
+  }
   const blockers = status.blockers ?? []
   if (blockers.length > 0 && status.localIsActive) {
     nodes.push(alertBox('warn', '当前有阻止或需要注意的关系状态', blockers.map(item => item.message)))
@@ -374,9 +421,7 @@ function renderOverview(status) {
       kv('Profile 快照', prof?.exists
         ? `${prof.profile?.bundles?.length ?? 0} 个 bundle · 更新于 ${fmtTime(prof.updatedAt)}`
         : '尚无 Profile 快照'),
-      kv('刷新状态', refresh
-        ? `${refresh.fresh ? '已刷新到最新快照' : '尚未刷新到最新快照'} · 工作区=${refresh.parts.workspaceFiles ? '新' : '需刷新'} · DSH=${refresh.parts.dshData ? '新' : '需刷新'} · Profile=${refresh.parts.profile ? '新' : '无需/需刷新'}`
-        : '尚未调用刷新接口'),
+      ...refreshPartRows(refresh),
     ))
   }
   return nodes
@@ -389,7 +434,7 @@ function renderAutoSync(status) {
   return card(
     { title: '自动同步', badges: [badge(auto?.enabled ? '已开启' : '已关闭', auto?.enabled ? 'success' : 'neutral'), badge(auto?.state ?? '—', tone)] },
     h('p', { className: 'card-note' }, active
-      ? '活动节点按 DSH 数据与工作区安静窗口自动推送增量到待命端快照；不会写入任何活动数据。待命节点不运行自动同步。'
+      ? '自动同步是一个聚合任务：安静后同时检查并推送 DSH 快照与工作区快照到待命端；不会写入任何活动数据。它与下方“手动同步”单类按钮互斥，不会同时运行。'
       : '只有活动节点运行自动同步。待命节点只接收活动节点推送并保存快照。'),
     kv('状态', `${auto?.state ?? '—'} · ${auto?.message ?? ''}`),
     kv('最近成功同步', fmtTime(auto?.lastSyncAt)),
@@ -407,11 +452,11 @@ function renderSyncCard(status) {
   const active = status.localIsActive && status.canControl
   if (!active) return null
   return card(
-    { title: '快照同步（active → standby）', note: '只更新待命端快照，不写待命端活动数据。待命端刷新是下一步的独立操作。' },
+    { title: '快照同步（active → standby）', note: '这里的按钮只手动执行单一类别，不会触发自动同步；自动同步是上方包含 DSH + 工作区的聚合任务，两者互斥。只更新待命端快照，不写待命端活动数据。' },
     h('div', { className: 'console-actions' },
-      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '生成活动节点当前清单并增量推送 DSH 数据到待命端快照。', onClick: () => runAction('同步 DSH 快照', () => api('/api/staging/sync', { method: 'POST' })) }, '同步 DSH 快照'),
-      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '按当前勾选与排除项推送工作区文件对象到待命端快照。', onClick: () => runAction('同步工作区快照', () => api('/api/workspace-files/sync', { method: 'POST', body: workspaceSelection() })) }, '同步工作区快照'),
-      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '推送 Profile 插件投影到待命端快照；凭据与登录态不参与。', onClick: () => runAction('同步 Profile 快照', () => api('/api/profile/sync', { method: 'POST' })) }, '同步 Profile 快照'),
+      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '手动生成活动节点当前清单并增量推送 DSH 数据到待命端快照；不会启动自动同步。', onClick: () => runAction('手动同步 DSH 快照', () => api('/api/staging/sync', { method: 'POST' })) }, '手动同步 DSH 快照'),
+      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '手动按当前勾选与排除项推送工作区文件对象到待命端快照；不会启动自动同步。', onClick: () => runAction('手动同步工作区快照', () => api('/api/workspace-files/sync', { method: 'POST', body: workspaceSelection() })) }, '手动同步工作区快照'),
+      h('button', { className: 'btn', type: 'button', disabled: Boolean(state.busy), title: '手动推送 Profile 插件投影到待命端快照；凭据与登录态不参与。', onClick: () => runAction('手动同步 Profile 快照', () => api('/api/profile/sync', { method: 'POST' })) }, '手动同步 Profile 快照'),
     ),
     h('p', { className: 'muted small' }, '最终切换前请先停止活动节点 DSH，再执行“最终同步”，随后刷新待命端。'),
   )
@@ -481,67 +526,76 @@ function renderMappingCard(status) {
   const active = status.localIsActive && status.canControl
   const draft = state.mappingDraft
   const entries = draft ? Object.entries(draft) : []
-  return card(
-    { title: '待命端路径映射', note: '路径映射属于待命端本机；由 active 面板经加密链路查看和修改。修改后需同步工作区快照并刷新待命端。' },
-    entries.length === 0
-      ? h('p', { className: 'muted' }, status.peer?.online ? '待命端尚无已提交的 DSH 快照，暂无可映射工作区。' : '对端离线，无法读取待命端映射。')
-      : h('div', null,
-          ...entries.map(([workspaceId, entry]) => h(
-            'div',
-            { className: 'console-workspace' },
-            h('div', { className: 'item-head' }, h('strong', null, entry.title || workspaceId)),
-            h('div', { className: 'item-path mono small' }, entry.sourcePath || '—'),
+  const dirtyLabel = state.mappingDirty ? ' · 有未保存修改' : ''
+  const content = entries.length === 0
+    ? h('p', { className: 'muted' }, status.peer?.online ? '待命端尚无已提交的 DSH 快照，暂无可映射工作区。' : '对端离线，无法读取待命端映射。')
+    : h('div', null,
+        ...entries.map(([workspaceId, entry]) => h(
+          'div',
+          { className: 'console-workspace' },
+          h('div', { className: 'item-head' }, h('strong', null, entry.title || workspaceId)),
+          h('div', { className: 'item-path mono small' }, entry.sourcePath || '—'),
+          h('input', {
+            className: 'mapping-input console-input',
+            type: 'text',
+            placeholder: '待命端目标目录绝对路径',
+            value: entry.targetPath,
+            disabled: Boolean(state.busy) || !active,
+            onInput: event => {
+              entry.targetPath = event.target.value
+              state.mappingDirty = true
+            },
+          }),
+          h('label', { className: 'console-check' },
             h('input', {
-              className: 'mapping-input console-input',
-              type: 'text',
-              placeholder: '待命端目标目录绝对路径',
-              value: entry.targetPath,
+              type: 'checkbox',
+              checked: entry.excluded,
               disabled: Boolean(state.busy) || !active,
-              onInput: event => {
-                entry.targetPath = event.target.value
+              onChange: event => {
+                entry.excluded = event.target.checked
                 state.mappingDirty = true
+                render()
               },
             }),
-            h('label', { className: 'console-check' },
-              h('input', {
-                type: 'checkbox',
-                checked: entry.excluded,
-                disabled: Boolean(state.busy) || !active,
-                onChange: event => {
-                  entry.excluded = event.target.checked
-                  state.mappingDirty = true
-                  render()
-                },
-              }),
-              ' 从热备与刷新中排除此工作区',
-            ),
-          )),
-          h('div', { className: 'console-actions' },
-            h('button', {
-              className: 'btn btn-primary',
-              type: 'button',
-              disabled: Boolean(state.busy) || !active,
-              onClick: () => runAction('保存路径映射', async () => {
-                const mappings = {}
-                const excluded = []
-                for (const [workspaceId, entry] of Object.entries(state.mappingDraft ?? {})) {
-                  mappings[workspaceId] = entry.targetPath?.trim() ?? ''
-                  if (entry.excluded) excluded.push(workspaceId)
-                }
-                await api('/api/standby/mapping', { method: 'PUT', body: { mappings, excludedWorkspaceIds: excluded } })
-                state.mappingDirty = false
-                state.mappingDraft = null
-              }),
-            }, '保存待命端路径映射'),
-            h('button', {
-              className: 'btn',
-              type: 'button',
-              disabled: Boolean(state.busy) || !active,
-              title: '在待命端生成只读会话改写预览，不修改任何数据。',
-              onClick: () => runAction('生成会话改写预览', () => api('/api/standby/preview', { method: 'POST' })),
-            }, '生成会话改写预览'),
+            ' 从热备与刷新中排除此工作区',
           ),
+        )),
+        h('div', { className: 'console-actions' },
+          h('button', {
+            className: 'btn btn-primary',
+            type: 'button',
+            disabled: Boolean(state.busy) || !active,
+            onClick: () => runAction('保存路径映射', async () => {
+              const mappings = {}
+              const excluded = []
+              for (const [workspaceId, entry] of Object.entries(state.mappingDraft ?? {})) {
+                mappings[workspaceId] = entry.targetPath?.trim() ?? ''
+                if (entry.excluded) excluded.push(workspaceId)
+              }
+              await api('/api/standby/mapping', { method: 'PUT', body: { mappings, excludedWorkspaceIds: excluded } })
+              state.mappingDirty = false
+              state.mappingDraft = null
+            }),
+          }, '保存待命端路径映射'),
+          h('button', {
+            className: 'btn',
+            type: 'button',
+            disabled: Boolean(state.busy) || !active,
+            title: '在待命端生成只读会话改写预览，不修改任何数据。',
+            onClick: () => runAction('生成会话改写预览', () => api('/api/standby/preview', { method: 'POST' })),
+          }, '生成会话改写预览'),
         ),
+      )
+  return card(
+    { title: '待命端路径映射', note: '路径映射属于待命端本机；由 active 面板经加密链路查看和修改。修改后需同步工作区快照并刷新待命端。' },
+    h('details', {
+      className: 'console-collapse',
+      open: state.mappingOpen,
+      onToggle: event => { state.mappingOpen = event.target.open },
+    },
+      h('summary', null, `展开/收起待命端路径映射（${entries.length} 个工作区${dirtyLabel}）`),
+      content,
+    ),
   )
 }
 
@@ -649,9 +703,7 @@ function renderRefreshCard(status) {
   return card(
     { title: '刷新待命端副本数据', note: '刷新只写待命端活动工作区/DSH 数据，不动 active。写入前自动备份；待命端 DSH 必须停止。刷新完成后才能提升。' },
     kv('待命端 DSH', guard ? `${guard.dshProcessCount ?? '未知'} 个进程（${guard.state}）` : (peer ? '尚未取得' : '对端离线')),
-    kv('当前快照刷新状态', refresh
-      ? `工作区文件=${refresh.parts.workspaceFiles ? '已刷新' : '需刷新'} · DSH=${refresh.parts.dshData ? '已刷新' : '需刷新'} · Profile=${refresh.parts.profile ? '已刷新' : '无需/需刷新'}`
-      : '尚未取得'),
+    ...refreshPartRows(refresh),
     h('div', { className: 'console-actions' },
       h('button', {
         className: 'btn',
@@ -687,14 +739,16 @@ function renderHandoverCard(status) {
   const promoteHints = []
   if (!localDshStopped) promoteHints.push('先停止本机（活动节点）DSH')
   if (!finalSyncCurrent) promoteHints.push('执行“最终同步”')
-  if (!refreshed) promoteHints.push('刷新待命端工作区文件与 DSH 数据')
+  if (!refreshed) promoteHints.push('使用「刷新待命端工作区文件」与「刷新待命端 DSH 数据」')
   if (!peerDshStopped) promoteHints.push('确认待命端 DSH 已停止')
   return card(
     { title: '计划内切换', badges: [badge(status.handover ? '提升进行中' : '空闲', status.handover ? 'warn' : 'neutral')] },
     h('p', { className: 'card-note' }, '只做计划内切换：停活动节点 DSH → 最终同步 → 刷新待命端 → 提升（epoch+1，面板跟随新 active）→ 手动启动新 active DSH。回切重复同一流程。应用不自动停/启 DSH，也不做故障自动接管。'),
     kv('本机 DSH', guard ? `${guard.dshProcessCount ?? '未知'} 个进程` : '尚未检测'),
     kv('最终同步', finalSyncCurrent ? `完成于 ${fmtTime(finalSync.completedAt)}` : '尚未执行或已过期'),
-    kv('待命端刷新', refreshed ? '已刷新到最新快照' : '尚未刷新到最新快照'),
+    kv('待命端刷新', refreshed
+      ? '已刷新到最新快照'
+      : '尚未刷新到最新快照 → 使用「刷新待命端工作区文件」「刷新待命端 DSH 数据」'),
     h('div', { className: 'console-actions' },
       h('button', {
         className: 'btn',
@@ -777,19 +831,27 @@ function renderLocalDirs(status) {
 }
 
 function renderLogs(status) {
+  const content = state.logs.length === 0
+    ? h('p', { className: 'muted small' }, '暂无日志。')
+    : h('div', { className: 'console-log' }, ...state.logs.slice(-30).reverse().map(entry => h(
+        'div',
+        { className: 'console-log-line' },
+        h('span', { className: 'mono small' }, fmtTime(entry.at ?? entry.time)),
+        ' ',
+        h('strong', null, entry.event ?? ''),
+        ' ',
+        h('span', null, entry.message ?? ''),
+      )))
   return card(
     { title: '本机活动日志', note: `最近 ${state.logs.length} 条；日志只记录脱敏摘要，不包含会话内容。` },
-    state.logs.length === 0
-      ? h('p', { className: 'muted small' }, '暂无日志。')
-      : h('div', { className: 'console-log' }, ...state.logs.slice(-30).reverse().map(entry => h(
-          'div',
-          { className: 'console-log-line' },
-          h('span', { className: 'mono small' }, fmtTime(entry.at ?? entry.time)),
-          ' ',
-          h('strong', null, entry.event ?? ''),
-          ' ',
-          h('span', null, entry.message ?? ''),
-        ))),
+    h('details', {
+      className: 'console-collapse',
+      open: state.logsOpen,
+      onToggle: event => { state.logsOpen = event.target.open },
+    },
+      h('summary', null, `展开/收起活动日志（最近 ${state.logs.length} 条）`),
+      content,
+    ),
   )
 }
 
