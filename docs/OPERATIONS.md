@@ -284,6 +284,16 @@ node src/cli.js source `
 
 备份不由“执行激活准备”自动创建，必须在目标端界面单独执行。工作区文件的覆盖前备份也独立于这份激活前备份，在目标端“写入目标工作区文件”时生成。备份不包含 `.credentials*`、`.env*`、`Cookies` 等内容，只覆盖激活会替换的目标活动数据，不等于整机备份。目标端状态目录中的备份与归档必须受到与活动数据同等的访问保护。
 
+### 备份占用与清理
+
+目标端界面提供“备份占用与清理（目标端）”卡片：
+
+- 只读盘点 `activation-backups` 下的 DSH 激活前备份（`dsh-*`）、Profile 备份（`profile-*`）、工作区被覆盖文件备份（`workspace-files/*`）以及 `activation-apply/*` 旧数据；列出每一项的名称、时间、大小、文件数和引用状态。`staging`、`workspace-files-staging` 当前镜像、`activation-preview` 缓存与 `role-failback` 归档记录本身不在清理范围。
+- 引用来源取自当前记录（`activation-backup.json`、`activation-apply-run.json`、`workspace-files-apply-run.json`、`profile-installation.json`）和 `role-failback/*/` 历史归档记录。**被当前记录引用的备份始终受保护，不可勾选、删除请求也会被拒绝。**
+- 未被引用或仅被历史归档引用的旧备份可以勾选；点击“清理选中备份”后会先弹出确认，列出条目、大小及归档引用警告，再提交明确确认。仅被历史归档引用的备份需要额外确认，清理后旧归档记录将失去对应备份。**不会自动删除任何备份。**
+- 对应接口：`GET /api/target/backups`（只读盘点）与 `POST /api/target/backups/cleanup`（JSON `{"confirm":true,"targets":[{"kind":"activation-backup","name":"…"}],"acknowledgeArchived":true}`；当前引用项返回 409 `backup_cleanup_current_reference`）。清理操作写入目标端活动日志 `backup.cleanup` / `backup.cleanup_failed`。
+- 建议对仍有回退需求的备份保留现场；清理前确认没有手工回滚或审计需要。当前活动数据与当前激活状态依赖的备份不得删除。
+
 ### 生成确认
 
 在源端界面点击“执行激活准备（最终同步）”。它会：

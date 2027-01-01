@@ -31,6 +31,13 @@ const state = {
   operations: [],
   togglingAutoSync: false,
   autoSyncError: null,
+  backups: null,
+  backupsLoading: false,
+  backupsError: null,
+  backupSelected: [],
+  backupDeleting: false,
+  backupDeleteError: null,
+  backupDeleteResult: null,
 }
 
 const collapsedCards = new Set()
@@ -1086,6 +1093,235 @@ function renderStagingCard(data) {
   )
 }
 
+function backupEntryKey(entry) {
+  return `${entry.kind}:${entry.name}`
+}
+
+function backupReferenceText(entry) {
+  const refs = Array.isArray(entry.references) ? entry.references : []
+  if (refs.length === 0) return '引用状态：未被任何当前或归档记录引用'
+  return '引用来源：' + refs.map(ref => `${ref.source === 'current' ? '当前' : '归档'} ${ref.record}`).join('；')
+}
+
+async function loadBackups() {
+  if (state.backupsLoading) return
+  state.backupsLoading = true
+  state.backupsError = null
+  render()
+  try {
+    const response = await fetch('/api/target/backups', { cache: 'no-store' })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `读取备份占用失败（HTTP ${response.status}）。`)
+    }
+    state.backups = payload
+    const selectable = new Set((payload.entries ?? []).filter(entry => entry.status !== 'current').map(backupEntryKey))
+    state.backupSelected = (state.backupSelected ?? []).filter(key => selectable.has(key))
+  } catch (error) {
+    state.backupsError = error?.message ?? String(error)
+  } finally {
+    state.backupsLoading = false
+    render()
+  }
+}
+
+async function cleanupSelectedBackups() {
+  if (state.backupDeleting || !state.backups) return
+  const selectedKeys = new Set(state.backupSelected ?? [])
+  const selected = (state.backups.entries ?? []).filter(entry =>
+    selectedKeys.has(backupEntryKey(entry)) && entry.status !== 'current')
+  if (selected.length === 0) return
+  const totalBytes = selected.reduce((sum, entry) => sum + (entry.bytes ?? 0), 0)
+  const archived = selected.filter(entry => entry.status === 'archived')
+  const lines = selected.map(entry =>
+    `- ${entry.label}：${entry.name}（${fmtBytes(entry.bytes)}，${entry.status === 'archived' ? '历史归档引用' : '未被引用'}）`).join('\n')
+  const warning = archived.length > 0
+    ? `\n\n其中 ${archived.length} 项仍被历史归档记录引用；清理后旧归档记录将失去对应备份。`
+    : ''
+  if (!window.confirm(`将永久删除以下备份，删除后无法恢复：\n\n${lines}\n\n合计 ${fmtBytes(totalBytes)}。${warning}\n\n确认清理？`)) return
+  state.backupDeleting = true
+  state.backupDeleteError = null
+  state.backupDeleteResult = null
+  render()
+  try {
+    const response = await fetch('/api/target/backups/cleanup', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        confirm: true,
+        targets: selected.map(entry => ({ kind: entry.kind, name: entry.name })),
+        acknowledgeArchived: archived.length > 0,
+      }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `清理备份失败（HTTP ${response.status}）。`)
+    }
+    state.backupDeleteResult = payload
+    state.backupSelected = []
+  } catch (error) {
+    state.backupDeleteError = error?.message ?? String(error)
+  } finally {
+    state.backupDeleting = false
+  }
+  await loadBackups()
+  render()
+}
+
+function renderBackupCleanupCard() {
+  const inventory = state.backups
+  const entries = Array.isArray(inventory?.entries) ? inventory.entries : []
+  const selectedKeys = new Set(state.backupSelected ?? [])
+  const selectedEntries = entries.filter(entry =>
+    selectedKeys.has(backupEntryKey(entry)) && entry.status !== 'current')
+  const selectedBytes = selectedEntries.reduce((sum, entry) => sum + (entry.bytes ?? 0), 0)
+  const badges = []
+  if (inventory) badges.push(badge(`共 ${inventory.totals.entries} 项 / ${fmtBytes(inventory.totals.bytes)}`, 'neutral'))
+  else badges.push(badge(state.backupsLoading ? '读取占用中' : '尚未读取', 'neutral'))
+  if (selectedEntries.length > 0) badges.push(badge(`已选择 ${selectedEntries.length} 项`, 'warn'))
+  const body = []
+  if (state.backupsError) {
+    body.push(h(
+      'div',
+      { className: 'alert alert-error', role: 'alert' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h('div', { className: 'alert-body' }, h('strong', null, '读取备份占用失败'), h('p', null, state.backupsError)),
+    ))
+  }
+  if (state.backupDeleteError) {
+    body.push(h(
+      'div',
+      { className: 'alert alert-error', role: 'alert' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h('div', { className: 'alert-body' }, h('strong', null, '清理备份失败'), h('p', null, state.backupDeleteError)),
+    ))
+  }
+  if (state.backupDeleteResult) {
+    const result = state.backupDeleteResult
+    body.push(h(
+      'div',
+      { className: 'alert alert-success', role: 'status' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '✓'),
+      h('div', { className: 'alert-body' },
+        h('strong', null, '旧备份已清理'),
+        h('p', null, `已删除 ${result.deleted?.length ?? 0} 项，释放 ${fmtBytes(result.freedBytes ?? 0)}（${result.freedFiles ?? 0} 个文件）。`),
+      ),
+    ))
+  }
+  if (!inventory) {
+    body.push(h(
+      'p',
+      { className: 'muted small' },
+      state.backupsLoading ? '正在盘点备份占用…' : '点击“刷新备份占用”读取各备份的大小、时间与引用状态。',
+    ))
+  } else {
+    const totals = inventory.totals
+    body.push(h(
+      'div',
+      { className: 'kv-list' },
+      kv('备份总占用', `${fmtBytes(totals.bytes)} · ${totals.files} 个文件 · ${totals.entries} 项`),
+      kv('当前引用（受保护）', `${totals.byStatus.current.entries} 项 · ${fmtBytes(totals.byStatus.current.bytes)}`),
+      kv('仅历史归档引用', `${totals.byStatus.archived.entries} 项 · ${fmtBytes(totals.byStatus.archived.bytes)}`),
+      kv('未被引用', `${totals.byStatus.unreferenced.entries} 项 · ${fmtBytes(totals.byStatus.unreferenced.bytes)}`),
+      kv('已选择', `${selectedEntries.length} 项 · ${fmtBytes(selectedBytes)}`),
+    ))
+    if (entries.length === 0) {
+      body.push(h('p', { className: 'muted small' }, '没有可盘点的激活备份或旧 apply 数据。'))
+    } else {
+      const rows = []
+      for (const entry of entries) {
+        const checkbox = h('input', {
+          className: 'backup-check',
+          type: 'checkbox',
+          'aria-label': `选择清理 ${entry.label} ${entry.name}`,
+        })
+        const entryKey = backupEntryKey(entry)
+        checkbox.checked = selectedKeys.has(entryKey) && entry.status !== 'current'
+        checkbox.disabled = state.backupDeleting || entry.status === 'current'
+        checkbox.addEventListener('change', event => {
+          if (event.target.checked) {
+            state.backupSelected = [...new Set([...(state.backupSelected ?? []), entryKey])]
+          } else {
+            state.backupSelected = (state.backupSelected ?? []).filter(key => key !== entryKey)
+          }
+          render()
+        })
+        const statusLabel = entry.status === 'current'
+          ? '当前引用（受保护）'
+          : entry.status === 'archived'
+            ? '仅历史归档引用'
+            : '未被引用'
+        const statusTone = entry.status === 'current' ? 'neutral' : entry.status === 'archived' ? 'warn' : 'success'
+        const cleanupBadge = entry.status === 'current' ? '不可清理' : entry.status === 'archived' ? '归档引用·需确认' : '可清理'
+        rows.push(h(
+          'div',
+          { className: 'backup-row' },
+          checkbox,
+          h(
+            'div',
+            { className: 'backup-info' },
+            h(
+              'div',
+              { className: 'backup-title' },
+              h('strong', null, entry.label),
+              ' ',
+              badge(cleanupBadge, statusTone),
+            ),
+            h('div', { className: 'muted small' }, `${entry.name} · ${fmtTime(entry.createdAt)} · ${fmtBytes(entry.bytes)} · ${entry.files} 个文件`),
+            h('div', { className: 'muted small' }, `${statusLabel} · ${backupReferenceText(entry)}`),
+          ),
+        ))
+      }
+      body.push(h('div', { className: 'backup-list' }, ...rows))
+    }
+  }
+  body.push(h(
+    'div',
+    { className: 'manifest-actions' },
+    h(
+      'button',
+      {
+        className: 'btn btn-primary',
+        type: 'button',
+        onClick: loadBackups,
+        disabled: state.backupsLoading,
+        title: '重新盘点目标状态目录中的备份/旧数据大小、时间与引用关系；只读，不删除任何文件。',
+      },
+      state.backupsLoading ? '正在盘点…' : '刷新备份占用',
+    ),
+    h(
+      'button',
+      {
+        className: 'btn btn-danger',
+        type: 'button',
+        onClick: cleanupSelectedBackups,
+        disabled: state.backupDeleting || selectedEntries.length === 0,
+        title: '永久删除已勾选的旧备份；当前引用项不可勾选，历史归档引用需额外确认。不会自动清理。',
+      },
+      state.backupDeleting ? '正在清理…' : `清理选中备份${selectedEntries.length > 0 ? `（${selectedEntries.length} 项）` : ''}`,
+    ),
+  ))
+  return card(
+    {
+      title: '备份占用与清理（目标端）',
+      badges,
+      note: '仅列出目标状态目录下 activation-backups（DSH 激活前备份、Profile 备份、工作区被覆盖文件备份）与 activation-apply 旧数据；不包含 staging、workspace-files-staging 当前镜像、activation-preview 缓存及 role-failback 归档记录本身。当前被记录引用的备份永远不可清理；未被引用或仅被历史归档引用的备份可在勾选并明确确认后永久删除；本页不会自动删除任何备份。',
+    },
+    ...body,
+  )
+}
+
 function renderStatusCard(data) {
   const receiver = data.receiver
   const role = data.roleState
@@ -1905,6 +2141,7 @@ function render() {
     main.append(renderActivationBackupCard(data))
     main.append(renderWorkspaceApplyCard())
     main.append(renderDshDataApplyCard(data))
+    main.append(renderBackupCleanupCard())
     main.append(renderRoadmapCard())
   }
 
@@ -1924,6 +2161,7 @@ function render() {
 }
 
 loadStatus()
+loadBackups()
 setInterval(() => {
   if (document.visibilityState === 'visible') loadStatus()
 }, REFRESH_INTERVAL_MS)

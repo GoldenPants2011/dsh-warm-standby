@@ -5,6 +5,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { APP_INFO } from './app-info.js'
 import { AutoSyncError, readAutoSyncConfig, writeAutoSyncConfig } from './auto-sync.js'
+import { BackupCleanupError, cleanupTargetBackups, inspectTargetBackups } from './backup-inventory.js'
 import { getActivityLogger } from './activity-log.js'
 import {
   applyWorkspaceFilePlan,
@@ -257,6 +258,8 @@ export function createReceiverUiServer({
       const isWorkspaceApplyApi = url.pathname === '/api/target/workspace-files/apply'
       const isActivationApplyApi = url.pathname === '/api/target/activation/apply'
       const isAutoSyncApi = url.pathname === '/api/target/auto-sync'
+      const isBackupsApi = url.pathname === '/api/target/backups'
+      const isBackupCleanupApi = url.pathname === '/api/target/backups/cleanup'
       const methodAllowed = method === 'GET'
         || (isMappingApi && method === 'PUT')
         || (isPreviewApi && method === 'POST')
@@ -267,12 +270,13 @@ export function createReceiverUiServer({
         || (isWorkspaceApplyApi && method === 'POST')
         || (isActivationApplyApi && method === 'POST')
         || (isAutoSyncApi && method === 'POST')
+        || (isBackupCleanupApi && method === 'POST')
       if (!methodAllowed) {
         response.setHeader('Allow', isMappingApi
           ? 'GET, PUT'
           : isAutoSyncApi
             ? 'GET, POST'
-            : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isActivationApplyApi)
+            : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isActivationApplyApi || isBackupCleanupApi)
               ? 'POST'
               : 'GET')
         sendJson(response, 405, {
@@ -295,6 +299,8 @@ export function createReceiverUiServer({
                           ? '应用目标 DSH 数据接口只支持 POST。'
                           : isAutoSyncApi
                             ? '目标端自动同步开关接口只支持 GET 与 POST。'
+                            : isBackupCleanupApi
+                              ? '备份清理接口只支持 POST。'
               : '目标端界面状态为只读视图。',
         })
         return
@@ -306,6 +312,77 @@ export function createReceiverUiServer({
           operations: typeof progress?.list === 'function' ? progress.list() : [],
           serverTime: new Date().toISOString(),
         })
+        return
+      }
+      if (isBackupsApi) {
+        try {
+          const inventory = await inspectTargetBackups(stateDir)
+          sendJson(response, 200, { ok: true, ...inventory })
+        } catch (error) {
+          if (error instanceof BackupCleanupError) {
+            sendJson(response, 409, { ok: false, error: error.code, message: error.message })
+            return
+          }
+          throw error
+        }
+        return
+      }
+      if (isBackupCleanupApi && method === 'POST') {
+        const contentType = String(request.headers['content-type'] ?? '').toLowerCase()
+        if (!contentType.includes('application/json')) {
+          sendJson(response, 415, {
+            error: 'unsupported_media_type',
+            message: '备份清理需要 application/json。',
+          })
+          return
+        }
+        let body
+        try {
+          const raw = await readRequestBody(request, 64 * 1024)
+          body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+        } catch {
+          sendJson(response, 400, { error: 'invalid_json', message: '备份清理请求不是有效 JSON。' })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(response, 400, { error: 'backup_cleanup_targets_invalid', message: '备份清理请求需要 JSON 对象。' })
+          return
+        }
+        try {
+          const result = await cleanupTargetBackups({
+            stateDir,
+            targets: body.targets ?? [],
+            confirm: body.confirm === true,
+            acknowledgeArchived: body.acknowledgeArchived === true,
+          })
+          await activityLog.action('backup.cleanup', '清理目标端旧备份', {
+            deleted: result.deleted.map(item => ({ kind: item.kind, name: item.name, bytes: item.bytes })),
+            freedBytes: result.freedBytes,
+            freedFiles: result.freedFiles,
+            archivedReferencesAcknowledged: result.archivedReferencesAcknowledged === true,
+          })
+          sendJson(response, 200, { ok: true, ...result })
+        } catch (error) {
+          if (error instanceof BackupCleanupError) {
+            const clientError = [
+              'backup_cleanup_confirmation_required',
+              'backup_cleanup_targets_invalid',
+              'backup_cleanup_target_invalid',
+              'backup_cleanup_kind_invalid',
+            ].includes(error.code)
+            await activityLog.action('backup.cleanup_failed', '清理目标端旧备份失败', {
+              code: error.code,
+              message: error.message,
+            }).catch(() => {})
+            sendJson(response, clientError ? 400 : 409, {
+              ok: false,
+              error: error.code,
+              message: error.message,
+            })
+            return
+          }
+          throw error
+        }
         return
       }
       if (isAutoSyncApi) {

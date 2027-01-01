@@ -52,6 +52,7 @@
 | 同步 | `src/link-crypto.js`、`src/link-client.js`、`src/staging-engine.js`、`src/staging-sync.js`、`src/profile-sync.js` | 密钥/加密信封、源端链路客户端、目标暂存状态机、暂存/Profile 同步 |
 | 自动同步 | `src/auto-sync.js` | 源端活动元数据指纹（DSH 数据 + 工作区文件）、安静窗口、默认关闭的双端开关、自动增量同步控制器与源端状态心跳 |
 | 目标启动闸门 | `src/target-startup-guard.js` | 目标 DSH 进程探测、源端心跳校验、DSH 启动时两次连续确认与告警记录 |
+| 备份治理 | `src/backup-inventory.js` | 目标端旧备份/旧 apply 数据的只读占用盘点、引用分析与明确确认后的清理 |
 | 工作区文件 | `src/workspace-files.js`、`src/workspace-files-sync.js`、`src/workspace-registry.js` | 完整镜像盘点、内容寻址对象同步、`workspace.json` 重写 |
 | 会话对齐 | `src/session-alignment.js`、`src/session-alignment-preview.js`、`src/session-projections.js` | 路径/分组规划与改写、目标预览任务、标题投影缓存回填 |
 | 目标写入 | `src/activation-backup.js`、`src/activation-apply.js`、`src/workspace-files-apply.js`、`src/profile-install.js` | 激活前备份、会话/附件/workspace 写入、目标工作区文件写入、Profile 安装 |
@@ -313,6 +314,7 @@
 | 状态 | `GET /api/target/status` |
 | 操作进度 | `GET /api/target/progress`（与接收端共享的进程内操作状态） |
 | 自动同步开关 | `GET/POST /api/target/auto-sync`（目标端自动同步开关；`GET /api/target/status` 同时返回开关、启动闸门与源端心跳摘要） |
+| 备份占用与清理 | `GET /api/target/backups`（盘点大小/时间/引用状态）、`POST /api/target/backups/cleanup`（需明确确认；当前引用项受保护） |
 | 路径映射 | `GET/PUT /api/target/path-mapping` |
 | 预览与写入计划 | `POST /api/target/session-alignment/preview`、`POST /api/target/workspace-files/plan` |
 | 写入与备份 | `POST /api/target/workspace-files/apply`、`POST /api/target/activation/backup`、`POST /api/target/activation/apply`、`POST /api/target/profile/install` |
