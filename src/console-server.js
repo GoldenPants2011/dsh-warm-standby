@@ -26,12 +26,14 @@ import {
   relationshipSummary,
 } from './relationship.js'
 import { syncToStaging } from './staging-sync.js'
+import { readStagingState } from './staging-engine.js'
 import { resolveStandbyPaths, describeStandbyPaths } from './standby-paths.js'
 import { scanWorkspaceFiles } from './workspace-files.js'
-import { ProfileSyncError, syncProfileToTarget } from './profile-sync.js'
+import { ProfileSyncError, readProfileStagingState, syncProfileToTarget } from './profile-sync.js'
 import {
   buildWorkspaceFileManifest,
   readWorkspaceFilesSelection,
+  readWorkspaceFilesStagingState,
   syncWorkspaceFilesToTarget,
   writeWorkspaceFilesSelection,
   WorkspaceFilesSyncError,
@@ -128,6 +130,51 @@ function sendFailure(response, statusCode, error) {
     message: error?.message ?? String(error),
     ...(Array.isArray(error?.issues) ? { issues: error.issues } : {}),
   })
+}
+
+function formatBytesShort(bytes) {
+  if (!Number.isFinite(bytes)) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[index]}`
+}
+
+function progressDetail(patch) {
+  if (!patch || typeof patch !== 'object') return ''
+  if (patch.unit === 'bytes' && Number.isFinite(patch.completed) && Number.isFinite(patch.total)) {
+    if (patch.total <= 0) return ''
+    return `（${formatBytesShort(patch.completed)} / ${formatBytesShort(patch.total)}）`
+  }
+  if (Number.isFinite(patch.completed) && Number.isFinite(patch.total) && patch.total > 0) {
+    return `（${patch.completed} / ${patch.total} ${patch.unit ?? ''}）`
+  }
+  return ''
+}
+
+function compactSnapshotSyncResult(result) {
+  if (!result) return null
+  return {
+    dsh: {
+      sessions: result.staging?.sessions ?? null,
+      unchanged: result.staging?.unchanged === true,
+      uploadedBytes: result.staging?.uploadedBytes ?? 0,
+      uploadedItems: result.staging?.uploadedItems ?? result.staging?.uploaded?.count ?? 0,
+    },
+    workspaceFiles: {
+      files: result.workspaceFiles?.files ?? 0,
+      uploadedObjects: result.workspaceFiles?.uploadedObjects ?? 0,
+      uploadedBytes: result.workspaceFiles?.uploadedBytes ?? 0,
+    },
+    profile: result.profile
+      ? { files: result.profile.files ?? 0, bytes: result.profile.bytes ?? 0, bundles: result.profile.bundles ?? 0 }
+      : null,
+  }
 }
 
 async function readFinalSyncRecord(stateDir) {
@@ -319,6 +366,73 @@ export function createNodeConsole({
     }
   }
 
+  async function readLocalStandbySnapshot(local) {
+    const staging = await readStagingState({
+      stateDir: effectiveStateDir,
+      stagingDir: standbyPaths.effective.stagingDir,
+    }).catch(() => null)
+    const workspaceState = await readWorkspaceFilesStagingState(effectiveStateDir).catch(() => null)
+    const profileState = await readProfileStagingState(effectiveStateDir).catch(() => null)
+    const matches = record => Boolean(record?.relationship
+      && record.relationship.relationshipId === local.relationshipId
+      && record.relationship.nodeId === local.activeNodeId
+      && record.relationship.epoch === local.epoch)
+    const usableStaging = matches(staging) ? staging : null
+    const usableWorkspace = matches(workspaceState) ? workspaceState : null
+    const usableProfile = matches(profileState) ? profileState : null
+    let refreshRecord = null
+    try {
+      const parsed = JSON.parse((await readFile(path.join(effectiveStateDir, 'standby-refresh.json'), 'utf8')).replace(/^\uFEFF/, ''))
+      if (parsed?.schema === 'dsh-warm-standby/standby-refresh@1') refreshRecord = parsed
+    } catch {}
+    const relationshipMatches = Boolean(refreshRecord
+      && refreshRecord.relationshipId === local.relationshipId
+      && refreshRecord.activeNodeId === local.activeNodeId
+      && refreshRecord.epoch === local.epoch)
+    const parts = {
+      workspaceFiles: Boolean(relationshipMatches && usableWorkspace
+        && refreshRecord.parts?.workspaceFiles?.updatedAt === usableWorkspace.updatedAt),
+      dshData: Boolean(relationshipMatches && usableStaging
+        && refreshRecord.parts?.dshData?.updatedAt === usableStaging.updatedAt),
+      profile: !usableProfile
+        || Boolean(relationshipMatches && refreshRecord.parts?.profile?.updatedAt === usableProfile.updatedAt),
+    }
+    return {
+      staging: usableStaging
+        ? {
+            exists: true,
+            updatedAt: usableStaging.updatedAt,
+            relationship: usableStaging.relationship ?? null,
+            sessions: { count: usableStaging.manifest?.sessions?.count ?? 0 },
+            attachments: { counts: usableStaging.manifest?.attachments?.counts ?? null },
+          }
+        : { exists: false, updatedAt: null, relationship: null, sessions: null, attachments: null },
+      workspaceFiles: usableWorkspace
+        ? {
+            exists: true,
+            updatedAt: usableWorkspace.updatedAt,
+            relationship: usableWorkspace.relationship ?? null,
+            summary: usableWorkspace.summary ?? null,
+          }
+        : { exists: false, updatedAt: null, relationship: null, summary: null },
+      profile: usableProfile
+        ? {
+            exists: true,
+            updatedAt: usableProfile.updatedAt,
+            relationship: usableProfile.relationship ?? null,
+            profile: usableProfile.profile ?? null,
+            bundleId: usableProfile.bundleId ?? null,
+          }
+        : { exists: false, updatedAt: null, relationship: null, profile: null, bundleId: null },
+      refresh: {
+        fresh: parts.workspaceFiles && parts.dshData && parts.profile,
+        relationshipMatches,
+        parts,
+        refresh: relationshipMatches ? refreshRecord : null,
+      },
+    }
+  }
+
   async function buildStatus() {
     const local = await relationshipStore.ensure()
     if (peerBaseUrl && Date.now() - peerCache.checkedAtMs > 2000) {
@@ -370,6 +484,7 @@ export function createNodeConsole({
       },
       guard: guard?.getStatus ? guard.getStatus() : null,
       finalSync: await readFinalSyncRecord(effectiveStateDir),
+      localStandby: await readLocalStandbySnapshot(local),
       autoSync: autoSyncController.getStatus(),
       localPaths: describeStandbyPaths(standbyPaths),
       environment,
@@ -382,22 +497,22 @@ export function createNodeConsole({
     return peerCache.status
   }
 
-  async function performStagingSync({ local, onProgress = null } = {}) {
-    const manifest = await currentManifest(patch => onProgress?.({ message: `生成活动节点清单：${patch?.message ?? '扫描中'}` }))
-    if (!manifest?.ready) {
+  async function performStagingSync({ local, onProgress = null, manifest = null } = {}) {
+    const current = manifest ?? await currentManifest(patch => onProgress?.({ message: `生成活动节点清单：${patch?.message ?? '扫描中'}` }))
+    if (!current?.ready) {
       throw Object.assign(
-        new Error(`当前活动节点清单尚未就绪：${manifest?.issues?.[0]?.message ?? '存在阻断项'}`),
+        new Error(`当前活动节点清单尚未就绪：${current?.issues?.[0]?.message ?? '存在阻断项'}`),
         { code: 'manifest_not_ready', statusCode: 409 },
       )
     }
     const client = await createPeerClient()
     const result = await syncToStaging({
-      currentManifest: manifest,
+      currentManifest: current,
       client,
       relationship: relationshipSummary(local),
       onProgress,
     })
-    return { manifest, result }
+    return { manifest: current, result }
   }
 
   async function performWorkspaceSync({ local, manifest = null, onProgress = null } = {}) {
@@ -438,33 +553,51 @@ export function createNodeConsole({
         : '自动同步（DSH + 工作区 → 待命端快照）',
       message: '生成活动节点清单（会话/附件/工作区）',
       unit: 'steps',
-      total: 5,
+      total: 4,
     })
     try {
-      const { manifest, result: stagingResult } = parts.includes('staging')
-        ? await performStagingSync({
-            local,
-            onProgress: patch => operation.update({
-              phase: 'staging',
-              message: `推送 DSH 快照：${patch?.message ?? '上传差异'}`,
-              ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
-              ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
-              ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
-            }),
-          })
-        : { manifest: await currentManifest(patch => operation.update({ message: `生成清单：${patch?.message ?? '扫描中'}` })), result: null }
+      const manifest = await currentManifest(patch => operation.update({ message: `生成清单：${patch?.message ?? '扫描中'}` }))
+      operation.update({
+        phase: 'manifest',
+        message: `清单完成：${manifest?.sessions?.count ?? 0} 个会话、${manifest?.attachments?.counts?.verifiedObjects ?? 0} 个附件对象、${manifest?.workspace?.count ?? 0} 个工作区`,
+        completed: 1,
+        total: 4,
+        unit: 'steps',
+      })
+      let stagingResult = null
+      if (parts.includes('staging')) {
+        const staging = await performStagingSync({
+          local,
+          manifest,
+          onProgress: patch => operation.update({
+            phase: 'staging',
+            message: `同步 DSH 快照：${patch?.message ?? '上传差异'}${progressDetail(patch)}`,
+          }),
+        })
+        stagingResult = staging.result
+        operation.update({
+          phase: 'staging',
+          message: stagingResult.unchanged
+            ? `DSH 快照完成：${manifest?.sessions?.count ?? 0} 个会话（无变化）`
+            : (stagingResult.uploaded?.bytes ?? 0) > 0
+              ? `DSH 快照完成：${manifest?.sessions?.count ?? 0} 个会话，上传 ${formatBytesShort(stagingResult.uploaded.bytes)}`
+              : `DSH 快照完成：${manifest?.sessions?.count ?? 0} 个会话（元数据已更新，无新增附件）`,
+          completed: 2,
+          total: 4,
+          unit: 'steps',
+        })
+      } else {
+        operation.update({ completed: 2, total: 4, unit: 'steps' })
+      }
       let workspaceInfo = null
       if (parts.includes('workspaceFiles')) {
-        operation.update({ phase: 'workspace-files', message: '推送工作区文件增量到待命端快照' })
+        operation.update({ phase: 'workspace-files', message: '同步工作区快照：准备上传工作区文件对象' })
         const result = await performWorkspaceSync({
           local,
           manifest,
           onProgress: patch => operation.update({
             phase: 'workspace-files',
-            message: `推送工作区文件：${patch?.message ?? '上传对象'}`,
-            ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
-            ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
-            ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+            message: `同步工作区快照：${patch?.message ?? '上传对象'}${progressDetail(patch)}`,
           }),
         })
         workspaceInfo = {
@@ -475,6 +608,17 @@ export function createNodeConsole({
           uploadedBytes: result.uploadedBytes ?? 0,
           reusedObjects: result.reusedObjects ?? 0,
         }
+        operation.update({
+          phase: 'workspace-files',
+          message: workspaceInfo.uploadedBytes > 0
+            ? `工作区快照完成：${workspaceInfo.files} 个文件，上传 ${workspaceInfo.uploadedObjects} 个对象（${formatBytesShort(workspaceInfo.uploadedBytes)}）`
+            : `工作区快照完成：${workspaceInfo.files} 个文件（无新增上传）`,
+          completed: 3,
+          total: 4,
+          unit: 'steps',
+        })
+      } else {
+        operation.update({ completed: 3, total: 4, unit: 'steps' })
       }
       const summary = {
         reason,
@@ -494,8 +638,15 @@ export function createNodeConsole({
           : null,
         workspaceFiles: workspaceInfo,
       }
+      operation.update({
+        phase: 'finish',
+        message: `同步完成：${summary.sessions ?? 0} 个会话、${summary.attachments ?? 0} 个附件对象、${summary.workspaces ?? 0} 个工作区${workspaceInfo ? `，${workspaceInfo.files} 个工作区文件` : ''}（仅待命端快照）`,
+        completed: 4,
+        total: 4,
+        unit: 'steps',
+      })
       operation.complete({
-        message: '同步完成，已写入待命端快照（未触碰活动数据）',
+        message: `同步完成：${summary.sessions ?? 0} 个会话、${summary.attachments ?? 0} 个附件对象、${summary.workspaces ?? 0} 个工作区${workspaceInfo ? `，${workspaceInfo.files} 个工作区文件` : ''}（仅待命端快照）`,
         result: {
           targetUpdatedAt: {
             staging: summary.staging?.targetUpdatedAt ?? null,
@@ -504,6 +655,13 @@ export function createNodeConsole({
           sessions: summary.sessions,
           attachments: summary.attachments,
           workspaces: summary.workspaces,
+          workspaceFiles: workspaceInfo
+            ? {
+                files: workspaceInfo.files,
+                uploadedObjects: workspaceInfo.uploadedObjects,
+                uploadedBytes: workspaceInfo.uploadedBytes,
+              }
+            : null,
         },
       })
       return { parts: { staging: summary.staging, workspaceFiles: workspaceInfo }, summary }
@@ -519,27 +677,35 @@ export function createNodeConsole({
     return client.reportNodeStatus(payload)
   }
 
-  async function runFinalSync({ local, operation = null, labelPrefix = '最终同步' }) {
+  async function runFinalSync({ local, operation = null, labelPrefix = '最终同步', progressMode = 'steps' }) {
+    const stepMode = progressMode === 'steps'
+    if (stepMode) operation?.update({ phase: 'manifest', message: `${labelPrefix}：准备活动节点清单`, completed: 0, total: 3, unit: 'steps' })
     const { manifest, result: stagingResult } = await performStagingSync({
       local,
       onProgress: patch => operation?.update({
         phase: 'staging',
-        message: `${labelPrefix} DSH 快照：${patch?.message ?? '上传差异'}`,
-        ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
-        ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
-        ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+        message: `${labelPrefix} DSH 快照：${patch?.message ?? '上传差异'}${progressDetail(patch)}`,
       }),
+    })
+    operation?.update({
+      phase: 'staging',
+      message: stagingResult.unchanged
+        ? `${labelPrefix} DSH 快照：已是最新（${manifest?.sessions?.count ?? 0} 个会话）`
+        : `${labelPrefix} DSH 快照：完成（${manifest?.sessions?.count ?? 0} 个会话${stagingResult.uploaded?.bytes ? `，上传 ${formatBytesShort(stagingResult.uploaded.bytes)}` : ''}）`,
+      ...(stepMode ? { completed: 1, total: 3, unit: 'steps' } : {}),
     })
     const workspaceResult = await performWorkspaceSync({
       local,
       manifest,
       onProgress: patch => operation?.update({
         phase: 'workspace-files',
-        message: `${labelPrefix}工作区快照：${patch?.message ?? '上传对象'}`,
-        ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
-        ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
-        ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+        message: `${labelPrefix} 工作区快照：${patch?.message ?? '上传对象'}${progressDetail(patch)}`,
       }),
+    })
+    operation?.update({
+      phase: 'workspace-files',
+      message: `${labelPrefix} 工作区快照：完成（${workspaceResult.files ?? 0} 个文件${workspaceResult.uploadedObjects ? `，上传 ${workspaceResult.uploadedObjects} 个对象` : ''}${workspaceResult.uploadedBytes ? ` · ${formatBytesShort(workspaceResult.uploadedBytes)}` : ''}）`,
+      ...(stepMode ? { completed: 2, total: 3, unit: 'steps' } : {}),
     })
     let profileResult = null
     const environment = await detectEnvironment(effectiveDetection).catch(() => null)
@@ -548,8 +714,24 @@ export function createNodeConsole({
       const hasNodeModules = await stat(path.join(profileDir, 'node_modules'))
         .then(info => info.isDirectory())
         .catch(() => false)
-      if (hasNodeModules) profileResult = await performProfileSync({ local })
+      if (hasNodeModules) {
+        operation?.update({ phase: 'profile', message: `${labelPrefix} Profile 快照：准备同步` })
+        profileResult = await performProfileSync({
+          local,
+          onProgress: patch => operation?.update({
+            phase: 'profile',
+            message: `${labelPrefix} Profile 快照：${patch?.message ?? '同步中'}${progressDetail(patch)}`,
+          }),
+        })
+      }
     }
+    operation?.update({
+      phase: 'profile',
+      message: profileResult
+        ? `${labelPrefix} Profile 快照：完成（${profileResult.files ?? 0} 个文件，${formatBytesShort(profileResult.bytes ?? 0)}，${profileResult.staged?.profile?.bundles?.length ?? 0} 个 bundle）`
+        : `${labelPrefix} Profile 快照：无可同步的 node_modules，跳过`,
+      ...(stepMode ? { completed: 3, total: 3, unit: 'steps' } : {}),
+    })
     return {
       manifest,
       staging: {
@@ -557,6 +739,7 @@ export function createNodeConsole({
         unchanged: stagingResult.unchanged === true,
         targetUpdatedAt: stagingResult.target?.updatedAt ?? null,
         uploadedBytes: stagingResult.uploaded?.bytes ?? 0,
+        uploadedItems: stagingResult.uploaded?.count ?? 0,
         sessions: stagingResult.target?.sessions?.count ?? manifest?.sessions?.count ?? null,
       },
       workspaceFiles: {
@@ -571,9 +754,10 @@ export function createNodeConsole({
     }
   }
 
-  async function finalSyncWithRecord(local, operation) {
+
+  async function finalSyncWithRecord(local, operation, progressMode = 'steps') {
     const before = await collectAutoSyncSnapshot()
-    const result = await runFinalSync({ local, operation })
+    const result = await runFinalSync({ local, operation, progressMode })
     const after = await collectAutoSyncSnapshot()
     if (before.signature !== after.signature) {
       throw Object.assign(
@@ -678,7 +862,7 @@ export function createNodeConsole({
       throw Object.assign(new Error('对端当前离线或关系不可用，不能刷新待命端或提升。'), { code: 'promotion_peer_offline', statusCode: 409 })
     }
     operation.update({ phase: 'final-sync', message: '后台最终同步活动节点快照', completed: 1, total: 5, unit: 'steps' })
-    const { result: finalResult } = await finalSyncWithRecord(local, operation)
+    const { result: finalResult } = await finalSyncWithRecord(local, operation, 'message')
     operation.update({ phase: 'refresh-workspace', message: '后台刷新待命端工作区文件', completed: 2, total: 5, unit: 'steps' })
     const workspaceRefresh = await refreshStandbyForPromotion(local, 'workspace-files')
     operation.update({ phase: 'refresh-dsh', message: '后台刷新待命端 DSH 数据（含 Profile）', completed: 3, total: 5, unit: 'steps' })
@@ -1015,14 +1199,16 @@ export function createNodeConsole({
         finalSyncInFlight = runFinalSync({ local, operation, labelPrefix: '同步' })
         try {
           const result = await finalSyncInFlight
-          operation.complete({ message: 'DSH、工作区与 Profile 快照已同步到待命端', result })
+          const compact = compactSnapshotSyncResult(result)
+          const summaryText = `同步完成：DSH ${compact.dsh?.sessions ?? 0} 个会话${compact.dsh?.unchanged ? '（无变化）' : compact.dsh?.uploadedBytes ? `（上传 ${formatBytesShort(compact.dsh.uploadedBytes)}）` : '（元数据已更新）'}，工作区 ${compact.workspaceFiles?.files ?? 0} 个文件${compact.workspaceFiles?.uploadedBytes ? `（上传 ${formatBytesShort(compact.workspaceFiles.uploadedBytes)}）` : '（无新增上传）'}，Profile ${compact.profile ? `${compact.profile.files} 个文件` : '跳过'}`
+          operation.complete({ message: summaryText, result: compact })
           await activityLog.action('sync.all', '手动同步全部快照到待命端', {
             sessions: result.staging?.sessions ?? null,
             workspaceFiles: result.workspaceFiles?.files ?? null,
             profileFiles: result.profile?.files ?? null,
           })
           await refreshPeerStatus()
-          sendJson(response, 200, { ok: true, result })
+          sendJson(response, 200, { ok: true, result: compact })
         } catch (error) {
           operation.fail(error)
           throw error
@@ -1142,14 +1328,18 @@ export function createNodeConsole({
         const local = await requireLocalActive({ noHandover: true })
         await requireDshStoppedLocal()
         if (finalSyncInFlight) throw Object.assign(new Error('最终同步正在进行。'), { code: 'final_sync_busy', statusCode: 409 })
-        const operation = operations.start('final-sync', { label: '切换前最终同步', message: '活动节点 DSH 已停止，同步最后变化', unit: 'steps', total: 5 })
+        const operation = operations.start('final-sync', { label: '切换前最终同步', message: '活动节点 DSH 已停止，同步最后变化', unit: 'steps', total: 3 })
         finalSyncInFlight = finalSyncWithRecord(local, operation)
         try {
           const outcome = await finalSyncInFlight
-          operation.complete({ message: '最终同步完成', result: outcome.result })
+          const compact = compactSnapshotSyncResult(outcome.result)
+          operation.complete({
+            message: `最终同步完成：DSH ${compact.dsh?.sessions ?? 0} 个会话${compact.dsh?.unchanged ? '（无变化）' : compact.dsh?.uploadedBytes ? `（上传 ${formatBytesShort(compact.dsh.uploadedBytes)}）` : '（元数据已更新）'}，工作区 ${compact.workspaceFiles?.files ?? 0} 个文件${compact.workspaceFiles?.uploadedBytes ? `（上传 ${formatBytesShort(compact.workspaceFiles.uploadedBytes)}）` : '（无新增上传）'}，Profile ${compact.profile ? `${compact.profile.files} 个文件` : '跳过'}`,
+            result: compact,
+          })
           await activityLog.action('handover.final_sync', '完成切换前最终同步', outcome.result)
           await refreshPeerStatus()
-          sendJson(response, 200, { ok: true, result: outcome.result })
+          sendJson(response, 200, { ok: true, result: compact })
         } catch (error) {
           operation.fail(error)
           throw error
@@ -1202,14 +1392,15 @@ export function createNodeConsole({
         finalSyncInFlight = orchestratePromotion(local, operation)
         try {
           const outcome = await finalSyncInFlight
+          const compactFinalSync = compactSnapshotSyncResult(outcome.finalSyncResult)
           operation.complete({
             message: outcome.recovered
               ? '提升已完成（通过状态对账恢复）；请在新 active 节点手动启动 DSH'
-              : `已提升为节点 ${outcome.relationship.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${outcome.relationship.epoch}）；请在新 active 节点手动启动 DSH`,
+              : `已提升为节点 ${outcome.relationship.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${outcome.relationship.epoch}）：最终同步 ${compactFinalSync?.dsh?.sessions ?? 0} 个会话 / ${compactFinalSync?.workspaceFiles?.files ?? 0} 个工作区文件，待命端工作区与 DSH 已刷新；请在新 active 节点手动启动 DSH`,
             result: {
               activeNodeId: outcome.relationship.activeNodeId,
               epoch: outcome.relationship.epoch,
-              finalSync: outcome.finalSyncResult ?? null,
+              finalSync: compactFinalSync,
               workspaceRefresh: outcome.workspaceRefresh ?? null,
               dshRefresh: outcome.dshRefresh ?? null,
             },
@@ -1226,7 +1417,7 @@ export function createNodeConsole({
             relationship: outcome.relationship,
             finalSync: outcome.finalSync,
             result: {
-              finalSync: outcome.finalSyncResult ?? null,
+              finalSync: compactFinalSync,
               workspaceRefresh: outcome.workspaceRefresh ?? null,
               dshRefresh: outcome.dshRefresh ?? null,
             },

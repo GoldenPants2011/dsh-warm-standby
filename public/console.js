@@ -17,8 +17,8 @@ const numberFormatter = new Intl.NumberFormat('zh-CN')
 
 const HIGHLIGHT_LABELS = new Set([
   '本机角色', '活动节点', '关系 epoch', '匹配状态', '对端',
-  '本机 DSH', '待命端 DSH', 'DSH', '工作区', 'Profile', '后台自动同步',
-  'DSH 快照', '工作区文件', 'DSH 数据', '刷新状态', '最近成功同步',
+  '本机 DSH', '待命端 DSH', 'DSH', '工作区', 'Profile', '后台自动同步', '待命端活动数据',
+  'DSH 快照', '工作区快照', 'Profile 快照', '工作区文件', 'DSH 数据', '刷新状态', '最近成功同步',
   '最终同步', '待命端刷新', '已纳入文件', '可选目录',
 ])
 
@@ -244,9 +244,9 @@ function renderProgress() {
       const completed = Number.isFinite(operation.completed) ? operation.completed : null
       let progressText = null
       if (operation.unit === 'bytes') {
-        if (total && completed !== null) progressText = `${fmtBytes(completed)} / ${fmtBytes(total)}`
-        else if (completed !== null) progressText = fmtBytes(completed)
-        else if (total) progressText = fmtBytes(total)
+        if (total > 0 && completed !== null) progressText = `${fmtBytes(completed)} / ${fmtBytes(total)}`
+        else if (completed > 0) progressText = fmtBytes(completed)
+        else if (total > 0) progressText = fmtBytes(total)
       } else if (total && completed !== null) {
         progressText = `${numberFormatter.format(completed)} / ${numberFormatter.format(total)} ${operation.unit ?? ''}`
       }
@@ -330,45 +330,63 @@ function syncBadge(text, tone) {
 
 function renderSyncCard(status) {
   const active = status.localIsActive && status.canControl
-  const peer = peerStatus()
-  const staging = peer?.staging
-  const workspace = peer?.workspaceFiles
-  const profile = peer?.profile
+  // The standby node owns the snapshot stores. The active console reads them
+  // from the peer receiver; the standby console reads the same local snapshot
+  // so both views show identical DSH / workspace / Profile state.
+  const standby = status.localIsActive ? status.peer?.status : status.localStandby
+  const staging = standby?.staging
+  const workspace = standby?.workspaceFiles
+  const profile = standby?.profile
+  const refresh = standby?.refresh
   const auto = status.autoSync
-  const dshSynced = auto?.parts?.staging?.synced === true
-  const workspaceSynced = auto?.parts?.workspaceFiles?.synced === true
-  const autoState = auto?.enabled
-    ? (auto.state === 'synced' ? badge('后台已同步', 'success') : badge(auto.state ?? '后台运行中', 'warn'))
-    : badge('后台自动同步未开启', 'warn')
+  const autoState = status.localIsActive
+    ? (auto?.enabled
+        ? (auto.state === 'synced' ? badge('后台已同步', 'success') : badge(auto.state ?? '后台运行中', 'warn'))
+        : badge('后台自动同步未开启', 'warn'))
+    : badge('后台自动同步由 active 节点运行', 'neutral')
+  const autoMessage = status.localIsActive
+    ? (auto?.message ?? '—')
+    : (status.peer?.online ? '待命节点不运行后台同步；由活动节点推送快照并发送心跳。' : '对端离线，无法确认后台同步状态。')
+  const missing = standby ? syncBadge('快照尚未生成', 'warn') : syncBadge('无法确认', 'warn')
+  const activityData = !standby
+    ? syncBadge('无法确认', 'warn')
+    : refresh?.fresh
+      ? h('div', null,
+          syncBadge('已写入', 'success'),
+          h('span', { className: 'muted small' }, ` 已刷新到最新快照${refresh.refresh?.updatedAt ? ` · ${fmtTime(refresh.refresh.updatedAt)}` : ''}`))
+      : h('div', null,
+          syncBadge('待写入', 'warn'),
+          h('span', { className: 'muted small' }, ' 当前只生成了待命端快照；点击“提升待命节点为 active”时由后台写入并显示进度'))
   return card(
     {
       title: '同步',
       badges: [autoState],
-      note: '后台自动同步持续推送 DSH 与工作区快照；“立即同步”一次推送 DSH、工作区与 Profile。两者互斥，不会同时运行。只写待命端快照，不写活动数据。',
+      note: '“快照已同步”表示待命端快照已生成，不代表活动数据已写入。待命端活动数据只在点击“提升待命节点为 active”时由后台写入（操作进度会显示最终同步/刷新/提升步骤）。后台自动同步持续推送 DSH 与工作区；Profile 随“立即同步”和提升更新。',
     },
-    kv('后台自动同步', auto?.message ?? '—'),
-    kv('DSH', staging?.exists
+    kv('后台自动同步', autoMessage),
+    kv('DSH 快照', staging?.exists
       ? h('div', null,
-          syncBadge(dshSynced ? '已同步' : '已暂存', dshSynced ? 'success' : 'warn'),
+          syncBadge('快照已同步', 'success'),
           h('span', { className: 'muted small' }, ` ${staging.sessions?.count ?? 0} 个会话 · 更新于 ${fmtTime(staging.updatedAt)}`))
-      : syncBadge('未同步', 'warn')),
-    kv('工作区', workspace?.exists
+      : missing),
+    kv('工作区快照', workspace?.exists
       ? h('div', null,
-          syncBadge(workspaceSynced ? '已同步' : '已暂存', workspaceSynced ? 'success' : 'warn'),
+          syncBadge('快照已同步', 'success'),
           h('span', { className: 'muted small' }, ` ${workspace.summary?.fileCount ?? 0} 个文件 · ${fmtBytes(workspace.summary?.totalBytes)} · 更新于 ${fmtTime(workspace.updatedAt)}`))
-      : syncBadge('未同步', 'warn')),
-    kv('Profile', profile?.exists
+      : missing),
+    kv('Profile 快照', profile?.exists
       ? h('div', null,
-          syncBadge('已同步', 'success'),
+          syncBadge('快照已同步', 'success'),
           h('span', { className: 'muted small' }, ` ${profile.profile?.bundles?.length ?? 0} 个 bundle · 更新于 ${fmtTime(profile.updatedAt)}`))
-      : syncBadge('未同步', 'warn')),
+      : missing),
+    kv('待命端活动数据', activityData),
     active
       ? h('div', { className: 'console-actions' },
           h('button', {
             className: 'btn btn-primary',
             type: 'button',
             disabled: Boolean(state.busy),
-            title: '手动同步 DSH、工作区与 Profile 快照到待命端；不会启动自动同步，也不会写待命端活动数据。',
+            title: '手动同步 DSH、工作区与 Profile 快照到待命端；只生成待命端快照，不写待命端活动数据。活动数据在提升时由后台写入。',
             onClick: () => runAction('立即同步', () => api('/api/sync/all', { method: 'POST' })),
           }, state.busy === '立即同步' ? '正在同步…' : '立即同步'),
         )

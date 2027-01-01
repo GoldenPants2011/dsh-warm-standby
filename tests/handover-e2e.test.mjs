@@ -175,6 +175,19 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   assert.equal(sourceStatus.canControl, true)
   assert.equal(sourceStatus.peer.status.staging.exists, true)
   assert.equal(sourceStatus.peer.status.workspaceFiles.exists, true)
+  const syncProgress = (await api(sourceUi, '/api/progress')).payload.operations.find(item => item.key === 'sync-all')
+  assert.ok(syncProgress)
+  assert.equal(syncProgress.unit, 'steps')
+  assert.match(syncProgress.message, /个会话/)
+  assert.match(syncProgress.message, /个文件/)
+  assert.equal(syncProgress.result?.dsh?.sessions, 1)
+
+  // The standby console must read its own snapshot stores, not the active node's empty receiver staging.
+  const standbyView = (await api(targetUi, '/api/status')).payload
+  assert.equal(standbyView.localIsActive, false)
+  assert.equal(standbyView.localStandby.staging.exists, true)
+  assert.equal(standbyView.localStandby.staging.sessions.count, sourceStatus.peer.status.staging.sessions.count)
+  assert.equal(standbyView.localStandby.workspaceFiles.exists, true)
 
   result = await api(sourceUi, '/api/standby/mapping', {
     method: 'PUT',

@@ -1,6 +1,6 @@
 # 实现细节
 
-当前版本 **0.3.2 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
+当前版本 **0.3.3 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 运行时入口
 
@@ -39,11 +39,11 @@
 - `POST /api/handover/orchestrate`：后台顺序执行最终同步、刷新待命端工作区/DSH（含 Profile）与提升，是精简控制台“提升待命节点为 active”调用的接口。`/api/handover/final-sync`、`/api/handover/promote`、`/api/handover/cancel` 与刷新/备份/预览接口仍保留用于维护/API 场景，但界面对应入口已隐藏。
 - `GET /api/storage`（只读列出本机目录；配对后修改根目录由接口拒绝）。
 
-所有控制接口先经 `requireLocalActive`：只有 `activeNodeId === nodeId` 的节点可执行；待命节点返回 `node_not_active`。`/api/status` 聚合本机关系、对端关系/快照/刷新/待命端 guard、本机 guard、自动同步、选择项、最终同步记录与阻塞项。`canControl` 仅在 active、无提升意图且双端关系校验通过时为 true。
+所有控制接口先经 `requireLocalActive`：只有 `activeNodeId === nodeId` 的节点可执行；待命节点返回 `node_not_active`。`/api/status` 聚合本机关系、对端关系/快照/刷新/待命端 guard、本机 guard、自动同步、选择项、最终同步记录与阻塞项，并返回 `localStandby`（本机读取的、关系/epoch 匹配的 DSH/工作区/Profile 暂存状态及 `standby-refresh.json` 刷新新鲜度）。`canControl` 仅在 active、无提升意图且双端关系校验通过时为 true。
 
 旧 `/api/baseline`、`/api/delta`、`/api/activation/*`、`/api/target/*` 端点已移除。控制台静态入口只提供新页面（`index.html` + `console.js`）。
 
-前端显示约定（0.3.2 精简面板）：只保留角色/匹配状态、DSH/工作区/Profile 同步状态、“立即同步”、操作进度、可折叠路径映射、“提升待命节点为 active”与可折叠活动日志。后台自动同步默认开启且无界面开关；手动同步与后台自动同步互斥；提升按钮由后台完成最终同步、刷新待命端与提升。字节类进度按 KB/MB/GB 显示；路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
+前端显示约定（0.3.3 精简面板）：只保留角色/匹配状态、DSH/工作区/Profile 快照状态、“待命端活动数据”行、“立即同步”、操作进度、可折叠路径映射、“提升待命节点为 active”与可折叠活动日志。绿色“快照已同步”只表示暂存快照已生成；“待命端活动数据”只在提升时由后台写入，界面显示“已写入/待写入”。active 控制台显示 `peer.status`，standby 控制台显示自己的 `localStandby`，避免两端不一致。同步进度按步骤带会话数、文件数、上传大小（无上传显示“无变化/无新增上传”，不显示 0 B）；提升时最终同步不覆盖 5 步进度总数。路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
 
 ## 加密接收代理（`receiver-server.js`）
 
