@@ -53,7 +53,7 @@
 | 同步 | `src/link-crypto.js`、`src/link-client.js`、`src/staging-engine.js`、`src/staging-sync.js`、`src/profile-sync.js` | 密钥/加密信封、源端链路客户端、目标暂存状态机、暂存/Profile 同步 |
 | 自动同步 | `src/auto-sync.js` | 源端活动元数据指纹（DSH 数据 + 工作区文件）、安静窗口、默认关闭的双端开关、自动增量同步控制器与源端状态心跳 |
 | 活动检测 | `src/dsh-session-activity.js` | 增量读取 DSH 会话日志的 turn/job 事件，识别进行中的回合与未结束后台任务，避免思考/长命令期间误判安静 |
-| 目标启动闸门 | `src/target-startup-guard.js` | 目标 DSH 进程探测、源端心跳校验、DSH 启动时两次连续确认与告警记录 |
+| 目标启动闸门 | `src/target-startup-guard.js` | 目标 DSH 进程探测、源端心跳校验、DSH 启动时两次连续确认、角色/写栅栏阻断判定与告警记录（只检测，不拦截外部启动） |
 | 备份治理 | `src/backup-inventory.js` | 目标端旧备份/旧 apply 数据的只读占用盘点、引用分析与明确确认后的清理 |
 | 工作区文件 | `src/workspace-files.js`、`src/workspace-files-sync.js`、`src/workspace-registry.js` | 完整镜像盘点、内容寻址对象同步、`workspace.json` 重写 |
 | 会话对齐 | `src/session-alignment.js`、`src/session-alignment-preview.js`、`src/session-projections.js` | 路径/分组规划与改写、目标预览任务、标题投影缓存回填 |
@@ -269,7 +269,7 @@
 - **仅写入（`writeOnly:true` / `--write-only`）**：执行到步骤 7 后停止，跳过步骤 8；源端保持 `fenced/owner=source`，目标端保持 `standby`，运行记录 `mode=write-only`、`ownershipFlipped=false`。确认仍有效时可再执行“单步：完成所有权翻转”。
 - **单步：进入写栅栏**只改本机源端角色为 `fenced/owner=source`；不向目标端写入，不翻转所有权。
 - **单步：完成所有权翻转**要求已有确认和源端 fenced，执行上述第 8 步；不重复写目标工作区/DSH 数据。
-- 目标端界面的“写入目标工作区文件”和“写入目标 DSH 数据”按钮只做各自写入，不会自动让源端写栅栏，也不会翻转所有权；手动使用时必须自行保证源端已停止写入。正常流程推荐由源端“仅写入目标数据（不翻转所有权）”统一两步写入。界面文案以“源端发起/只读预检”和“目标端写入”区分执行方；接口错误与运行记录中的步骤名称也使用“写入”。
+- 目标端界面的“写入目标工作区文件”和“写入目标 DSH 数据”按钮必须同时满足：源端已进入同代次写栅栏（镜像角色为 `fenced/owner=source` 且带 activationId）、目标端为 `standby/owner=source`、目标 DSH 进程数为 0；写入目标 DSH 数据前还必须有 `workspace-files-apply-run.json`。按钮不会自动写栅栏或翻转所有权；源端仍活动时按钮禁用，接口返回 `source_not_fenced`。正常流程推荐由源端“仅写入目标数据（不翻转所有权）”统一两步写入。界面文案以“源端发起/只读预检”和“目标端写入”区分执行方；接口错误与运行记录中的步骤名称也使用“写入”。
 
 完成后，源端保持隔离，目标端为活动写者。应用不会自动启动目标 DSH；用户需在目标桌面手动启动 DSH，并验证会话、标题与工作区。验证通过前，源端不应重新启动写入。
 

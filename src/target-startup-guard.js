@@ -262,21 +262,21 @@ export function createTargetStartupGuard({
     }
     if (targetRole) {
       if (targetRole.state !== 'active') {
-        warnings.push({
+        blockers.push({
           code: 'target_role_not_active',
           message: '目标端当前不是活动写者；在完成所有权翻转前启动 DSH，可能在两端同时写入。',
         })
       } else if (targetRole.owner !== 'target') {
-        warnings.push({
+        blockers.push({
           code: 'target_owner_unexpected',
           message: '目标端处于活动状态但所有权不在目标端，请先核对两端角色。',
         })
       }
     } else {
-      warnings.push({ code: 'target_role_unavailable', message: '无法读取目标端角色状态。' })
+      blockers.push({ code: 'target_role_unavailable', message: '无法读取目标端角色状态。' })
     }
     if (record?.sourceRole && record.sourceRole.state !== 'fenced') {
-      warnings.push({
+      blockers.push({
         code: 'source_role_not_fenced',
         message: '源端角色尚未进入写栅栏；请在确认源端 DSH 已停止并完成所有权翻转后再启动目标 DSH。',
       })

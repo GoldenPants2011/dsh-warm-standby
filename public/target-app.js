@@ -656,7 +656,7 @@ async function loadWorkspaceApplyPlan() {
 async function applyWorkspaceFilesFromUi() {
   const plan = state.workspaceApplyPlan
   if (state.applyingWorkspaceFiles || !plan?.ok) return
-  if (!window.confirm(`将把暂存的工作区文件写入本机目标映射目录：新增 ${plan.summary.add.files} 个、覆盖 ${plan.summary.overwrite.files} 个（覆盖前备份约 ${fmtBytes(plan.summary.overwrite.bytes)}）、保持不变 ${plan.summary.unchanged.files} 个。已排除的工作区不参与写入；这是目标端激活写入步骤，目标 DSH 必须已停止。确认继续？`)) return
+  if (!window.confirm(`将把暂存的工作区文件写入本机目标映射目录：新增 ${plan.summary.add.files} 个、覆盖 ${plan.summary.overwrite.files} 个（覆盖前备份约 ${fmtBytes(plan.summary.overwrite.bytes)}）、保持不变 ${plan.summary.unchanged.files} 个。已排除的工作区不参与写入；仅当源端已进入同代次写栅栏、目标端待命且目标 DSH 已停止时此按钮可用，本按钮不会自动写栅栏。确认继续？`)) return
   state.applyingWorkspaceFiles = true
   state.workspaceApplyError = null
   state.workspaceApplyResult = null
@@ -725,7 +725,7 @@ async function rewindWorkspaceRecordFromUi() {
 
 async function applyActivationDshDataFromUi() {
   if (state.applyingDshData) return
-  if (!window.confirm('将把改写后的会话、attachments 与重写后的 workspace.json 写入本机目标活动 DSH；旧数据会被保留在 activation-apply 与激活备份中，目标 DSH 必须已停止。确认继续？')) return
+  if (!window.confirm('将把改写后的会话、attachments 与重写后的 workspace.json 写入本机目标活动 DSH；旧数据会被保留在 activation-apply 与激活备份中。仅当源端已进入同代次写栅栏、目标工作区文件写入记录存在、目标端待命且目标 DSH 已停止时此按钮可用；本按钮不会自动写栅栏或翻转所有权。确认继续？')) return
   state.applyingDshData = true
   state.dshDataApplyError = null
   state.dshDataApplyResult = null
@@ -972,9 +972,9 @@ function renderStartupGuardCard(data) {
         ? 'alert alert-success'
         : 'alert alert-warn'
     const alertText = guard.state === 'dsh_running_unsafe'
-      ? '目标端 DSH 正在运行，但“源端已排空 + 同步已完成”的安全确认未通过。请立即确认源端 DSH 已停止、数据已安静且同步完成；本应用只告警，不会结束 DSH 进程。'
+      ? '目标端 DSH 正在运行，但安全确认未通过：需要源端已排空且同步完成，同时目标端已完成所有权翻转、源端已进入写栅栏。请立即确认源端 DSH 已停止且未在写入；本应用只检测并告警，无法阻止外部启动，也不会结束 DSH 进程。'
       : guard.state === 'dsh_running_ready'
-        ? '已检测到目标端 DSH 运行，两次连续确认均通过：源端数据已安静、自动同步完成，且目标暂存与源端同步结果一致。仍请自行确认源端 DSH 已停止以避免双写。'
+        ? '已检测到目标端 DSH 运行，两次连续确认均通过：源端数据已安静、自动同步完成、暂存一致、目标端已取得所有权且源端已进入写栅栏。仍请自行确认源端 DSH 已停止以避免双写。'
         : guard.state === 'dsh_stopped'
           ? (guard.ready === true
               ? '目标端 DSH 已停止；启动前检查通过（源端已排空、同步已完成、暂存一致）。此时启动目标 DSH 仍需完成所有权翻转等正式流程。'
@@ -1032,7 +1032,7 @@ function renderStartupGuardCard(data) {
     {
       title: '目标 DSH 启动安全闸门',
       badges: [badge(info.label, info.tone)],
-      note: '目标端持续探测本机 DSH 进程；检测到 DSH 启动时，自动连续两次确认源端已排空（DSH 会话/附件/工作区数据安静）且最近自动同步完成、目标暂存与源端同步结果一致。确认不通过只高亮告警并记录活动日志，不会结束 DSH 进程。',
+      note: '目标端持续探测本机 DSH 进程；检测到 DSH 启动时，自动连续两次确认源端已排空、最近自动同步完成、暂存一致、目标端已取得所有权且源端已进入写栅栏。这是检测告警而非启动拦截：应用不会启动或终止 DSH，也无法阻止从桌面外部启动；安全条件未满足时应立即停止目标 DSH。',
     },
     ...body,
   )
@@ -1853,13 +1853,13 @@ function renderWorkspaceApplyCard() {
         disabled: state.applyingWorkspaceFiles || state.workspaceApplyPlanLoading || !plan?.ok || applyLock?.locked === true,
         title: applyLock?.locked
           ? applyLock.message
-          : '把暂存工作区文件写入目标映射目录；仅建议在源端已写栅栏并停止写入后使用，本按钮不会改变角色。',
+          : '把暂存工作区文件写入目标映射目录；仅在源端已进入同代次写栅栏、目标端待命且目标 DSH 停止时可用，本按钮不会改变角色。',
       },
       state.applyingWorkspaceFiles ? '正在写入目标工作区文件…' : '写入目标工作区文件（先备份覆盖项）',
     ),
     h('span', { className: 'muted small' }, '计算计划为只读；写入时会先备份将被覆盖的目标文件，写完逐文件校验，失败时回滚已写入项；已排除的工作区不参与写入，不删除目标目录中未列入源端清单的文件。'),
   ))
-  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标工作区文件，不写会话/附件/workspace.json，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已进入写栅栏并停止写入；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一完成工作区与 DSH 数据两步写入。'))
+  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标工作区文件，不写会话/附件/workspace.json，也不会让源端进入写栅栏或翻转所有权。按钮仅在源端已进入同代次写栅栏、目标端待命、目标 DSH 停止且写入计划无阻断时可用；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一完成工作区与 DSH 数据两步写入。'))
   if (canRewind) {
     body.push(h(
       'div',
@@ -1951,13 +1951,15 @@ function renderDshDataApplyCard(data) {
         disabled: state.applyingDshData || !backup || applyLock?.locked === true,
         title: applyLock?.locked
           ? applyLock.message
-          : !backup ? '请先创建激活前备份' : '会替换目标活动 DSH 数据',
+          : !backup
+          ? '请先创建激活前备份'
+          : '会替换目标活动 DSH 数据；仅在源端已进入同代次写栅栏、目标工作区文件写入记录存在、目标端待命且目标 DSH 停止时可用',
       },
       state.applyingDshData ? '正在写入目标 DSH 数据…' : '写入目标 DSH 数据（会话/附件/workspace.json）',
     ),
     h('span', { className: 'muted small' }, '会先构建并校验完整新数据再切换；失败会尝试恢复旧数据。不会启动目标 DSH，也不会翻转角色。'),
   ))
-  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标 DSH 数据，不写目标工作区文件，也不会让源端进入写栅栏或翻转所有权。手动使用前请确认源端已写栅栏并停止写入、目标 DSH 已停止；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一执行，之后再单独完成所有权翻转。'))
+  body.push(h('p', { className: 'card-footnote' }, '此按钮只写入本机目标 DSH 数据，不写目标工作区文件，也不会让源端进入写栅栏或翻转所有权。按钮仅在源端已进入同代次写栅栏、目标工作区写入记录存在、目标端待命且目标 DSH 停止时可用；推荐由源端激活器的“仅写入目标数据（不翻转所有权）”统一执行，之后再单独完成所有权翻转。'))
   if (state.dshDataApplyError) {
     body.push(h('p', { className: 'card-footnote' }, `写入目标 DSH 数据失败：${state.dshDataApplyError}`))
   }
@@ -2167,6 +2169,23 @@ function renderWorkspaceRecoveryBanner(data = state.data) {
   )
 }
 
+function renderDshRuntimeBanner(data = state.data) {
+  const guard = data?.startupGuard
+  if (guard?.state !== 'dsh_running_unsafe') return null
+  return h(
+    'div',
+    { className: 'alert alert-error', role: 'alert' },
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+    h(
+      'div',
+      { className: 'alert-body' },
+      h('strong', null, '目标 DSH 正在运行，但切换安全条件未全部满足'),
+      h('p', null, '请立即停止目标 DSH，确认源端已停止写入且所有权/写栅栏状态正确。本应用只检测并告警，不能阻止你从桌面启动 DSH，也不会终止 DSH 进程。'),
+      ...(guard.blockers ?? []).map(item => h('p', null, item.message)),
+    ),
+  )
+}
+
 function renderFlowChain(currentIndex) {
   const currentStage = FLOW_STAGES[currentIndex] ?? FLOW_STAGES[0]
   const ownerNames = currentStage.owners.map(owner => owner === 'source' ? '源端' : '目标端')
@@ -2325,6 +2344,7 @@ function render() {
 
   const lockBanner = renderTargetStageLockBanner()
   const recoveryBanner = renderWorkspaceRecoveryBanner(data)
+  const runtimeBanner = renderDshRuntimeBanner(data)
   const shell = h(
     'div',
     { className: 'app-shell' },
@@ -2332,6 +2352,7 @@ function render() {
     renderFlowChain(targetFlowCurrentIndex(data)),
     ...(lockBanner ? [lockBanner] : []),
     ...(recoveryBanner ? [recoveryBanner] : []),
+    ...(runtimeBanner ? [runtimeBanner] : []),
     renderProgressPanel(),
     data ? renderGlance(data) : null,
     main,

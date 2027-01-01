@@ -14,7 +14,7 @@ import { RoleStateStore, roleStateSummary } from '../src/role-state.js'
 
 test('flow stage index uses shared target artifacts and roles consistently', () => {
   const activeSource = { state: 'active', owner: 'source', generation: 1 }
-  const fencedSource = { state: 'fenced', owner: 'source', generation: 1 }
+  const fencedSource = { state: 'fenced', owner: 'source', generation: 1, activationId: 'activation-1' }
   const standbyTarget = { state: 'standby', owner: 'source', generation: 1 }
   const activeTarget = { state: 'active', owner: 'target', generation: 2 }
   assert.equal(computeFlowStageIndex({}), 0)
@@ -65,7 +65,7 @@ test('source role mirror and target artifacts are read back without DSH content'
 
 test('flow action locks protect earlier stages once stage 06 starts', () => {
   const activeSource = { state: 'active', owner: 'source', generation: 1 }
-  const fencedSource = { state: 'fenced', owner: 'source', generation: 1 }
+  const fencedSource = { state: 'fenced', owner: 'source', generation: 1, activationId: 'activation-1' }
   const standbyTarget = { state: 'standby', owner: 'source', generation: 1 }
   const activeTarget = { state: 'active', owner: 'target', generation: 2 }
 
@@ -73,8 +73,10 @@ test('flow action locks protect earlier stages once stage 06 starts', () => {
   assert.equal(gates.stage06Started, false)
   assert.equal(gates.actions.stagingSync.locked, false)
   assert.equal(gates.actions.mappingEdit.locked, false)
-  assert.equal(gates.actions.workspaceFilesApply.locked, false)
-  assert.equal(gates.actions.dshDataApply.locked, false)
+  assert.equal(gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.code, 'source_not_fenced')
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.code, 'source_not_fenced')
 
   gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: standbyTarget, applyRuns: { workspaceFiles: true } })
   assert.equal(gates.stage06Started, true)
@@ -86,8 +88,10 @@ test('flow action locks protect earlier stages once stage 06 starts', () => {
   assert.equal(gates.actions.activationBackup.locked, true)
   assert.equal(gates.actions.activationPrepare.locked, true)
   assert.equal(gates.actions.autoSync.locked, true)
-  assert.equal(gates.actions.workspaceFilesApply.locked, false)
-  assert.equal(gates.actions.dshDataApply.locked, false)
+  assert.equal(gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.code, 'source_not_fenced')
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.code, 'source_not_fenced')
 
   gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: standbyTarget, applyRuns: { activation: true } })
   assert.equal(gates.dshApplied, true)
@@ -102,7 +106,26 @@ test('flow action locks protect earlier stages once stage 06 starts', () => {
   assert.equal(gates.actions.mappingEdit.locked, true)
   assert.equal(gates.actions.activationBackup.locked, true)
   assert.equal(gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.code, 'workspace_files_apply_required')
+
+  gates = computeFlowActionLocks({
+    sourceRole: fencedSource,
+    targetRole: standbyTarget,
+    applyRuns: { workspaceFiles: true },
+  })
+  assert.equal(gates.actions.workspaceFilesApply.locked, false)
   assert.equal(gates.actions.dshDataApply.locked, false)
+
+  gates = computeFlowActionLocks({
+    sourceRole: { ...fencedSource, generation: 2 },
+    targetRole: standbyTarget,
+    applyRuns: { workspaceFiles: true },
+  })
+  assert.equal(gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(gates.actions.workspaceFilesApply.code, 'source_not_fenced')
+  assert.equal(gates.actions.dshDataApply.locked, true)
+  assert.equal(gates.actions.dshDataApply.code, 'source_not_fenced')
 
   gates = computeFlowActionLocks({ sourceRole: activeSource, targetRole: activeTarget })
   assert.equal(gates.targetActive, true)

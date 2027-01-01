@@ -137,7 +137,7 @@ test('guard rejects stale source heartbeats and mismatched target staging', asyn
   assert.equal(status.confirmations.length, 1)
 })
 
-test('guard records source-not-drained, sync-incomplete and role warnings', async () => {
+test('guard records source-not-drained, sync-incomplete and role blockers', async () => {
   const h = guardHarness()
   await h.guard.noteSourceStatus(heartbeatPayload({
     activity: { drained: false, quietForMs: 100, dshFiles: 2, workspaceFiles: 3, workspaces: 1, ok: true },
@@ -156,8 +156,14 @@ test('guard records source-not-drained, sync-incomplete and role warnings', asyn
   }))
   status = await warning.guard.checkNow()
   assert.equal(status.state, 'dsh_stopped')
-  assert.ok(status.warnings.some(item => item.code === 'target_role_not_active'))
-  assert.ok(status.warnings.some(item => item.code === 'source_role_not_fenced'))
+  assert.equal(status.ready, false)
+  assert.ok(status.blockers.some(item => item.code === 'target_role_not_active'))
+  assert.ok(status.blockers.some(item => item.code === 'source_role_not_fenced'))
+  warning.setProcessCount(1)
+  status = await warning.guard.checkNow()
+  assert.equal(status.state, 'dsh_running_unsafe')
+  assert.ok(status.blockers.some(item => item.code === 'target_role_not_active'))
+  assert.ok(status.blockers.some(item => item.code === 'source_role_not_fenced'))
 })
 
 test('guard notices when the target DSH exits after a ready check', async () => {

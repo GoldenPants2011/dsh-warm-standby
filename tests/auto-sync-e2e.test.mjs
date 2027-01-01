@@ -108,10 +108,11 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   await writeFile(keyFile, `${linkKey.toString('base64url')}\n`, 'utf8')
 
   let targetProcessCount = 0
+  let guardRole = createInitialRoleState('target')
   const guard = createTargetStartupGuard({
     stateDir: targetStateDir,
     stagingDir: targetStagingDir,
-    readRole: async () => createInitialRoleState('target'),
+    readRole: async () => guardRole,
     probe: async () => ({ dshProcessCount: targetProcessCount }),
     readLocalStagingUpdatedAt: async () => {
       const state = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
@@ -167,14 +168,17 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   await waitFor(() => guard.getHeartbeat() != null, 'source heartbeat at target')
   let guardStatus = await guard.checkNow()
   assert.equal(guardStatus.state, 'dsh_stopped')
-  assert.equal(guardStatus.ready, true)
+  assert.equal(guardStatus.ready, false)
   assert.equal(guardStatus.source.sync.synced, true)
+  assert.ok(guardStatus.blockers.some(item => item.code === 'target_role_not_active'))
+  assert.ok(guardStatus.blockers.some(item => item.code === 'source_role_not_fenced'))
 
   targetProcessCount = 1
   guardStatus = await guard.checkNow()
-  assert.equal(guardStatus.state, 'dsh_running_ready')
-  assert.equal(guardStatus.confirmations.length, 2)
-  assert.ok(guardStatus.confirmations.every(item => item.pass === true))
+  assert.equal(guardStatus.state, 'dsh_running_unsafe')
+  assert.equal(guardStatus.ready, false)
+  assert.ok(guardStatus.blockers.some(item => item.code === 'target_role_not_active'))
+  assert.ok(guardStatus.blockers.some(item => item.code === 'source_role_not_fenced'))
 
   await writeAutoSyncConfig(targetStateDir, { enabled: false })
   await waitFor(() => {
@@ -207,10 +211,7 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
     const status = sourceServer.autoSync.getStatus()
     return status.synced === true && status.heartbeat.lastSentAt ? status : null
   }, 'synced heartbeat after second cycle')
-  targetProcessCount = 1
-  guardStatus = await guard.checkNow()
-  assert.equal(guardStatus.state, 'dsh_running_ready')
-  assert.equal(guardStatus.blockers.length, 0)
+  const syncedHeartbeat = guard.getHeartbeat()
 
   await writeFile(path.join(targetStateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
   await waitFor(() => {
@@ -226,4 +227,15 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   const lockedRun = await fetch(`${sourceBaseUrl}/api/auto-sync/run`, { method: 'POST' })
   assert.equal(lockedRun.status, 409)
   assert.equal((await lockedRun.json()).error, 'stage_locked')
+
+  sourceServer.autoSync.stop()
+  guardRole = { ...createInitialRoleState('target'), state: 'active', owner: 'target', generation: 2 }
+  await guard.noteSourceStatus({
+    ...syncedHeartbeat,
+    sourceRole: { ...(syncedHeartbeat.sourceRole ?? {}), state: 'fenced', owner: 'target', generation: 2 },
+  })
+  targetProcessCount = 1
+  guardStatus = await guard.checkNow()
+  assert.equal(guardStatus.state, 'dsh_running_ready')
+  assert.equal(guardStatus.blockers.length, 0)
 })

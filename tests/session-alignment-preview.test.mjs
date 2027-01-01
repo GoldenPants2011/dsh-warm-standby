@@ -460,7 +460,8 @@ test('target UI exposes session alignment and gated preview job API', async t =>
   assert.equal(lockedStatus.flow.gates.actions.profileInstall.locked, true)
   assert.equal(lockedStatus.flow.gates.actions.activationBackup.locked, true)
   assert.equal(lockedStatus.flow.gates.actions.mappingEdit.locked, true)
-  assert.equal(lockedStatus.flow.gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(lockedStatus.flow.gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(lockedStatus.flow.gates.actions.workspaceFilesApply.code, 'source_not_fenced')
   const lockedPreview = await fetch(`${baseUrl}/api/target/session-alignment/preview`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

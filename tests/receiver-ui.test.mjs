@@ -100,6 +100,8 @@ test('target UI status is loopback-only, read-only and exposes only a safe stagi
   assert.match(targetScript, /result-highlight/)
   assert.match(targetScript, /renderStartupGuardCard/)
   assert.match(targetScript, /目标 DSH 启动安全闸门/)
+  assert.match(targetScript, /目标 DSH 正在运行，但切换安全条件未全部满足/)
+  assert.match(targetScript, /function renderDshRuntimeBanner/)
   assert.match(targetScript, /renderAutoSyncCard/)
   assert.match(targetScript, /api\/target\/auto-sync/)
   assert.match(targetScript, /自动同步两端开关（目标端）/)
@@ -411,7 +413,8 @@ test('target UI archives a workspace-only apply record back to preparation', asy
   assert.equal(before.flow.gates.stage06Started, true)
   assert.equal(before.flow.gates.writeStarted, true)
   assert.equal(before.flow.gates.actions.sessionPreview.locked, true)
-  assert.equal(before.flow.gates.actions.workspaceFilesApply.locked, false)
+  assert.equal(before.flow.gates.actions.workspaceFilesApply.locked, true)
+  assert.equal(before.flow.gates.actions.workspaceFilesApply.code, 'source_not_fenced')
   const noConfirm = await fetch(`${baseUrl}/api/target/workspace-files/rewind`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -465,4 +468,51 @@ test('target UI archives a workspace-only apply record back to preparation', asy
   })
   assert.equal(generationMismatch.status, 409)
   assert.equal((await generationMismatch.json()).error, 'workspace_files_rewind_generation_mismatch')
+})
+
+test('target UI direct writes require a same-generation source write fence and workspace apply record', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-target-ui-fence-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'staging')
+  await mkdir(stateDir, { recursive: true })
+  await mkdir(stagingDir, { recursive: true })
+  await new RoleStateStore({ stateDir, localRole: 'target' }).ensure()
+  await mirrorSourceRole(stateDir, createInitialRoleState('source'))
+  const server = createReceiverUiServer({
+    stateDir,
+    stagingDir,
+    linkPort: 43170,
+    systemProbe: async () => ({ dshProcessCount: 0 }),
+  })
+  const baseUrl = await listen(server)
+  t.after(() => new Promise(resolve => server.close(() => resolve())))
+  const post = pathname => fetch(`${baseUrl}${pathname}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirm: true }),
+  })
+
+  for (const pathname of ['/api/target/workspace-files/apply', '/api/target/activation/apply']) {
+    const response = await post(pathname)
+    assert.equal(response.status, 409, pathname)
+    assert.equal((await response.json()).error, 'source_not_fenced', pathname)
+  }
+
+  await mirrorSourceRole(stateDir, {
+    ...createInitialRoleState('source'),
+    state: 'fenced',
+    activationId: 'activation-1',
+  })
+  const fencedWorkspace = await post('/api/target/workspace-files/apply')
+  assert.equal(fencedWorkspace.status, 409)
+  assert.equal((await fencedWorkspace.json()).error, 'activation_backup_missing')
+  const fencedDsh = await post('/api/target/activation/apply')
+  assert.equal(fencedDsh.status, 409)
+  assert.equal((await fencedDsh.json()).error, 'workspace_files_apply_required')
+
+  await writeFile(path.join(stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  const fencedDshWithWorkspace = await post('/api/target/activation/apply')
+  assert.equal(fencedDshWithWorkspace.status, 409)
+  assert.equal((await fencedDshWithWorkspace.json()).error, 'target_dsh_home_unconfigured')
 })

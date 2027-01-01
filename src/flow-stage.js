@@ -65,6 +65,13 @@ export function computeFlowActionLocks({
   const writeStarted = applyRuns?.workspaceFiles === true || dshApplied
   const fenced = sourceState === 'fenced' || targetState === 'activating'
   const stage06Started = targetActive || fenced || writeStarted
+  const targetWriteRoleReady = targetState === 'standby' && targetRole?.owner === 'source'
+  const sourceWriteFenceReady = sourceState === 'fenced'
+    && sourceRole?.owner === 'source'
+    && Boolean(sourceRole?.activationId)
+    && Number.isInteger(sourceRole?.generation)
+    && Number.isInteger(targetRole?.generation)
+    && sourceRole.generation === targetRole.generation
 
   let stageMessage = null
   if (targetActive) {
@@ -84,7 +91,14 @@ export function computeFlowActionLocks({
         'stage_locked_after_dsh_apply',
         '目标 DSH 数据已应用，不能再补写目标工作区文件；如需重新激活，请先按正式回切流程归档旧记录。',
       )
-      : openActionLock()
+      : !targetWriteRoleReady
+        ? blockedActionLock('role_state_blocked', '目标端当前不是待命角色，不能写入目标工作区文件。')
+        : !sourceWriteFenceReady
+          ? blockedActionLock(
+            'source_not_fenced',
+            '源端尚未进入同代次写栅栏（或写栅栏状态不一致）。只有源端已完成激活确认并进入写栅栏、目标端仍待命时，目标端写入按钮才可用；切勿在源端仍可能写入时直接写目标。',
+          )
+          : openActionLock()
   const dshDataApply = targetActive
     ? blockedActionLock('stage_locked', stageMessage)
     : dshApplied
@@ -92,7 +106,19 @@ export function computeFlowActionLocks({
         'stage_locked_after_dsh_apply',
         '目标 DSH 数据已写入，不能重复应用；如需重新激活，请先按正式回切流程归档旧记录。',
       )
-      : openActionLock()
+      : !targetWriteRoleReady
+        ? blockedActionLock('role_state_blocked', '目标端当前不是待命角色，不能写入目标 DSH 数据。')
+        : !sourceWriteFenceReady
+          ? blockedActionLock(
+            'source_not_fenced',
+            '源端尚未进入同代次写栅栏（或写栅栏状态不一致）。只有源端已完成激活确认并进入写栅栏、目标端仍待命时，才允许写入目标 DSH 数据；切勿在源端仍可能写入时直接切换到目标。',
+          )
+          : applyRuns?.workspaceFiles !== true
+            ? blockedActionLock(
+              'workspace_files_apply_required',
+              '目标工作区文件尚未写入或写入记录已归档。请先在源端写栅栏后完成目标工作区文件写入，再写入目标 DSH 数据。',
+            )
+            : openActionLock()
 
   return {
     stage06Started,
