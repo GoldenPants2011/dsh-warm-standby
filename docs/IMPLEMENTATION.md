@@ -2,7 +2,7 @@
 
 > 本文是暖备应用的功能、协议与实现细节参考。首次使用请先阅读 [README](../README.md)，部署与操作步骤见 [运维指南](OPERATIONS.md)，模块划分见 [架构说明](ARCHITECTURE.md)。
 
-本应用独立于 DSH 插件。当前版本为 **0.2.11 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、写栅栏进入与取消、默认关闭的两端开关空闲自动同步（含 DSH 回合/后台任务活动检测）、只告警不拦截的目标 DSH 启动安全闸门、阶段时序锁、仅写工作区文件后的归档恢复、更完整的操作进度，以及目标端备份占用盘点与确认清理。应用不会自动启动目标 DSH。
+本应用独立于 DSH 插件。当前版本为 **0.2.12 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、写栅栏进入与取消、默认关闭的两端开关空闲自动同步（含 DSH 回合/后台任务活动检测）、只告警不拦截的目标 DSH 启动安全闸门、阶段时序锁、仅写工作区文件后的归档恢复、更完整的操作进度，以及目标端备份占用盘点与确认清理。应用不会自动启动目标 DSH。
 
 ## 当前已实现
 
@@ -139,7 +139,7 @@
   - 目标端 `POST /api/target/workspace-files/apply`（仅回环、JSON 必须含 `confirm:true`）或界面“写入目标工作区文件（先备份覆盖项）”按钮（会再次弹出确认）。要求目标角色为 standby、目标 DSH 进程数为 0、已有激活前备份（`activation-backup.json`）且写入计划无阻断项。
   - 按计划写入新增文件、覆盖变化文件；覆盖前把目标现有文件复制到 `<activationBackupsDir>/workspace-files/<运行时间>/<workspaceId>/<相对路径>`；每次写入先写临时文件再改名，写后校验大小与 SHA-256。任何写入/校验失败时回滚已应用的新增（删除）与覆盖（从备份恢复），并保留备份与失败信息。
   - 不删除目标目录中不在源端清单里的文件；执行记录写入 `workspace-files-apply-run.json` 并写目标端运行日志。此步只处理工作区文件；会话、附件与 `workspace.json` 由写入目标 DSH 数据步骤处理，所有权翻转由执行器后续步骤完成；目标 DSH 需由用户手动启动。
-  - 仅写工作区文件后的返回准备阶段：目标端 `POST /api/target/workspace-files/rewind`（仅回环、JSON `confirm:true`）或界面“归档写入记录并返回准备阶段”按钮。仅当目标端为 `standby/owner=source`、源端镜像为同代次 `active/owner=source`、目标 DSH 进程数为 0、存在 `workspace-files-apply-run.json` 且不存在 `activation-apply-run.json` 时可用。`src/workspace-files-apply.js` 的 `archiveWorkspaceFilesApplyRecord` 把写入记录原样移动到 `<目标状态目录>/activation-resets/<时间戳>-<随机后缀>/workspace-files-apply-run.json`，并写 `reset.json` 摘要；不删除激活备份、工作区覆盖前备份或目标文件，也不恢复已写入的目标工作区文件。归档成功后阶段锁依据消失，源端推送/激活准备/自动同步重新解锁；自动同步是否实际接管仍取决于两端开关，且只刷新目标暂存，不写目标活动工作区。操作进度 key 为 `target-workspace-files-rewind`，活动日志为 `workspace_files.rewind` / `workspace_files.rewind_failed`。
+  - 仅写工作区文件后的返回准备阶段：目标端 `POST /api/target/workspace-files/rewind`（仅回环、JSON `confirm:true`）或界面“归档写入记录并返回准备阶段”按钮；当源端活动、目标端待命且同代次、目标 DSH 已停止且只有工作区文件写入记录时，目标端页面顶部警告横幅也会显示同一入口，避免入口只藏在下方写入卡片中。仅当目标端为 `standby/owner=source`、源端镜像为同代次 `active/owner=source`、目标 DSH 进程数为 0、存在 `workspace-files-apply-run.json` 且不存在 `activation-apply-run.json` 时可用。`src/workspace-files-apply.js` 的 `archiveWorkspaceFilesApplyRecord` 把写入记录原样移动到 `<目标状态目录>/activation-resets/<时间戳>-<随机后缀>/workspace-files-apply-run.json`，并写 `reset.json` 摘要；不删除激活备份、工作区覆盖前备份或目标文件，也不恢复已写入的目标工作区文件。归档成功后阶段锁依据消失，源端推送/激活准备/自动同步重新解锁；自动同步是否实际接管仍取决于两端开关，且只刷新目标暂存，不写目标活动工作区。操作进度 key 为 `target-workspace-files-rewind`，活动日志为 `workspace_files.rewind` / `workspace_files.rewind_failed`。
 - 写入目标 DSH 数据（激活写入阶段，目标端需显式确认，不会启动 DSH 或翻转角色）：
   - 目标端 `POST /api/target/activation/apply`（仅回环、JSON 必须含 `confirm:true`）或界面“写入目标 DSH 数据（会话/附件/workspace.json）”按钮（再次弹窗确认）。要求目标角色 standby、目标 DSH 进程数 0、已有激活前备份、暂存清单与映射可用且会话对齐无阻断。
   - 先在接收端状态目录 `activation-apply/<运行>/prepared` 构建完整新数据：按会话对齐计划改写 cwd/嵌套 path 并写入目标存储分组目录（跳过未挂接历史会话与已排除工作区会话）、复制暂存 attachments、按映射与排除重写 workspace.json 并清理 global 引用；全部分支校验后再切换到目标活动 `.dsh`。
@@ -172,7 +172,7 @@
   - 仅顶层 `_work` 目录标记为可选（`defaultSelected:false`），默认不计入，需在盘点卡片中显式勾选（键为 `工作区ID::目录名`）；其他大目录不再默认跳过。盘点结果显示默认纳入与可选目录的文件数/字节数。安全上限默认 2,000,000 个文件，超出标记 `fileLimitExceeded`。
   - 完整镜像可能包含大量依赖、缓存、构建产物和本地工具链；可在大目录盘点后自行决定是否纳入顶层 `_work`。被排除的工作区、未勾选的 `_work` 及其文件不会进入目标端。
   - 工作区文件暂存同步：源端 `POST /api/workspace-files/sync`（JSON 可带 `selectedOptionals` / `excludedWorkspaceIds`，界面“同步工作区文件到目标暂存”按钮使用当前勾选）通过加密链路把选中文件按内容寻址对象分块传输到目标端 `<目标状态目录>/workspace-files-staging`，逐对象核对大小与 SHA-256 后提交；同时写出 `workspace-files-staging-state.json`（含工作区文件清单与摘要）。重复内容只存一份；后续同步按对象复用未变化文件，只上传新增/变化对象，并清理未被当前清单引用的旧对象。接收端把上传会话清单缓存到内存，避免每个分块重复解析大清单；提交时校验全部对象并清理缓存。接收端再次校验相对路径，接受被 `.gitignore` 忽略的普通路径，但仍拒绝路径穿越、绝对路径、盘符与非法路径段；工作区文件清单上限 200000 条、32 MiB，加密链路单次请求体默认上限 64 MiB。只写接收端状态目录，不写目标活动工作区或活动 DSH。
-  - 预检接入：源端把最近一次 `selectedOptionals` / `excludedWorkspaceIds` 保存到 `<源状态目录>/workspace-files-selection.json`；激活预检时按当前勾选与文件内容重新生成工作区文件清单（会读取并哈希选中文件），把不含时间戳的清单指纹传给目标端；目标端比较暂存清单指纹：一致则不再报 `workspace_files_not_synced`，不一致/未同步仍阻断；提示会指出来源端的重新同步入口，以及仅写工作区文件状态下先由目标端归档写入记录返回准备阶段的路径。自动同步只刷新目标暂存，不写目标活动工作区。源端界面预检显示“工作区文件 已暂存/未同步或有变化”标签。
+  - 预检接入：源端把最近一次 `selectedOptionals` / `excludedWorkspaceIds` 保存到 `<源状态目录>/workspace-files-selection.json`；激活预检时按当前勾选与文件内容重新生成工作区文件清单（会读取并哈希选中文件），把不含时间戳的清单指纹传给目标端；目标端比较暂存清单指纹：一致则不再报 `workspace_files_not_synced`，不一致/未同步仍阻断；提示会明确指出源端“推送工作区文件到目标暂存”入口，以及仅写工作区文件状态下先由目标端归档写入记录返回准备阶段的路径。自动同步只刷新目标暂存，不写目标活动工作区。源端界面预检显示“工作区文件 已暂存/未同步或有变化”标签。
   - 目标工作区文件写入（写入映射的目标目录、覆盖前备份、校验与失败回滚）和写入目标 DSH 数据已实现；目标目录中不在源端清单里的文件不会被删除。受控激活执行器已接入单一编排与独立 CLI（可选停源）；应用不会自动启动目标 DSH。
 
 ## 界面路线

@@ -88,6 +88,8 @@ test('target UI status is loopback-only, read-only and exposes only a safe stagi
   assert.match(targetScript, /归档写入记录并返回准备阶段/)
   assert.match(targetScript, /rewindWorkspaceRecordFromUi/)
   assert.match(targetScript, /api\/target\/workspace-files\/rewind/)
+  assert.match(targetScript, /仅写了工作区文件：可安全返回准备阶段/)
+  assert.match(targetScript, /function canRewindWorkspaceOnly/)
   assert.match(targetScript, /写入目标 DSH 数据（会话\/附件\/workspace\.json）/)
   assert.match(targetScript, /已排除（不参与写入）/)
   assert.match(targetScript, /已排除不参与写入的工作区/)

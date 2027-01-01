@@ -1786,13 +1786,7 @@ function renderWorkspaceApplyCard() {
   const plan = state.workspaceApplyPlan
   const applyLock = targetStageActionLock('workspaceFilesApply')
   const data = state.data
-  const canRewind = data?.applyRuns?.workspaceFiles === true
-    && data?.applyRuns?.activation !== true
-    && data?.roleState?.state === 'standby'
-    && data?.roleState?.owner === 'source'
-    && data?.sourceRole?.state === 'active'
-    && data?.sourceRole?.owner === 'source'
-    && data?.startupGuard?.state === 'dsh_stopped'
+  const canRewind = canRewindWorkspaceOnly(data)
   const badges = []
   if (state.workspaceApplyPlanLoading) badges.push(badge('计算中', 'neutral'))
   else if (plan) badges.push(badge(plan.ok ? '写入计划就绪' : '写入计划有阻断', plan.ok ? 'success' : 'error'))
@@ -2132,6 +2126,47 @@ function renderTargetStageLockBanner() {
   )
 }
 
+function canRewindWorkspaceOnly(data = state.data) {
+  return data?.applyRuns?.workspaceFiles === true
+    && data?.applyRuns?.activation !== true
+    && data?.roleState?.state === 'standby'
+    && data?.roleState?.owner === 'source'
+    && data?.sourceRole?.state === 'active'
+    && data?.sourceRole?.owner === 'source'
+    && data?.sourceRole?.generation === data?.roleState?.generation
+    && data?.startupGuard?.state === 'dsh_stopped'
+}
+
+function renderWorkspaceRecoveryBanner(data = state.data) {
+  if (!canRewindWorkspaceOnly(data)) return null
+  return h(
+    'div',
+    { className: 'alert alert-warn', role: 'status' },
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+    h(
+      'div',
+      { className: 'alert-body' },
+      h('strong', null, '仅写了工作区文件：可安全返回准备阶段'),
+      h('p', null, '源端文件或选择变化时，先归档这次工作区文件写入记录并返回准备阶段，再重新同步和写入。归档不会恢复已写入的目标工作区文件，也不会删除激活备份或覆盖前备份。'),
+      h(
+        'div',
+        { className: 'manifest-actions' },
+        h(
+          'button',
+          {
+            className: 'btn btn-danger',
+            type: 'button',
+            onClick: rewindWorkspaceRecordFromUi,
+            disabled: state.rewindingWorkspaceRecord,
+            title: '仅在源端仍活动、目标端待命且同代次、目标 DSH 已停止且尚未写入目标 DSH 数据时可用；移动写入记录到 activation-resets 归档，解除阶段锁但不恢复目标文件。',
+          },
+          state.rewindingWorkspaceRecord ? '正在归档…' : '归档写入记录并返回准备阶段',
+        ),
+      ),
+    ),
+  )
+}
+
 function renderFlowChain(currentIndex) {
   const currentStage = FLOW_STAGES[currentIndex] ?? FLOW_STAGES[0]
   const ownerNames = currentStage.owners.map(owner => owner === 'source' ? '源端' : '目标端')
@@ -2289,12 +2324,14 @@ function render() {
   }
 
   const lockBanner = renderTargetStageLockBanner()
+  const recoveryBanner = renderWorkspaceRecoveryBanner(data)
   const shell = h(
     'div',
     { className: 'app-shell' },
     renderHeader(data),
     renderFlowChain(targetFlowCurrentIndex(data)),
     ...(lockBanner ? [lockBanner] : []),
+    ...(recoveryBanner ? [recoveryBanner] : []),
     renderProgressPanel(),
     data ? renderGlance(data) : null,
     main,
