@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   buildRoleLaunchSpec,
+  deriveRelationshipId,
   pairingKeyFilePath,
   readSetupConfig,
   SetupConfigError,
@@ -21,7 +22,7 @@ async function makeRoot(t, prefix) {
   return root
 }
 
-test('source pairing result writes a private key file and a launchable source setup', async t => {
+test('source pairing result writes a private key file and a symmetric node setup', async t => {
   const root = await makeRoot(t, 'dsh-warm-standby-setup-source-')
   const stateDir = path.join(root, 'source-state')
   const dshExecutable = path.join(root, 'DeepSeek Harness.exe')
@@ -30,7 +31,6 @@ test('source pairing result writes a private key file and a launchable source se
     stateDir,
     role: 'source',
     linkKey,
-    targetInvite: { linkPort: 43170 },
     peer: {
       role: 'target',
       displayName: 'Target workstation',
@@ -49,9 +49,12 @@ test('source pairing result writes a private key file and a launchable source se
   })
 
   assert.equal(config.role, 'source')
+  assert.equal(config.nodeId, 'source')
+  assert.equal(config.relationshipId, deriveRelationshipId('device-source', 'device-target'))
   assert.equal(config.peerUrl, 'http://192.168.50.20:43170')
-  assert.equal(config.linkPort, null)
-  assert.equal(config.listenHost, null)
+  assert.equal(config.linkPort, 43170)
+  assert.equal(config.listenHost, '0.0.0.0')
+  assert.equal(config.uiPort, 43160)
   assert.equal(config.pairedAt, NOW.toISOString())
   assert.equal(config.dshExecutable, path.resolve(dshExecutable))
   assert.deepEqual(await readSetupConfig(stateDir), config)
@@ -63,18 +66,17 @@ test('source pairing result writes a private key file and a launchable source se
 
   const spec = buildRoleLaunchSpec({ config, stateDir })
   assert.equal(spec.role, 'source')
-  assert.match(spec.entry, /[\\/]src[\\/]main\.js$/)
+  assert.match(spec.entry, /[\\/]src[\\/]node-main\.js$/)
   assert.deepEqual(spec.args.slice(0, 2), ['--state-dir', path.resolve(stateDir)])
-  assert.equal(spec.args.includes('--peer-url'), true)
-  assert.equal(spec.args[spec.args.indexOf('--peer-url') + 1], 'http://192.168.50.20:43170')
-  assert.equal(spec.args[spec.args.indexOf('--port') + 1], '43160')
+  assert.equal(spec.args.includes('--peer-url'), false)
+  assert.equal(spec.args.includes('--port'), false)
   assert.equal(spec.args[spec.args.indexOf('--profile') + 1], 'desktop')
   assert.equal(spec.args[spec.args.indexOf('--dsh-executable') + 1], path.resolve(dshExecutable))
   assert.equal(spec.localUrl, 'http://127.0.0.1:43160/')
   assert.equal(spec.healthUrl, 'http://127.0.0.1:43160/api/health')
 })
 
-test('target pairing result writes a LAN listener setup and target launch arguments', async t => {
+test('target pairing result writes the same node runtime with a reachable peer url and local profile', async t => {
   const root = await makeRoot(t, 'dsh-warm-standby-setup-target-')
   const stateDir = path.join(root, 'target-state')
   const dshExecutable = path.join(root, 'DeepSeek Harness.exe')
@@ -85,46 +87,99 @@ test('target pairing result writes a LAN listener setup and target launch argume
     stateDir,
     role: 'target',
     linkKey,
-    targetInvite: { linkPort: 43170 },
     peer: {
       role: 'source',
       displayName: 'Source workstation',
       deviceId: 'device-source',
       address: '192.168.50.10',
+      linkPort: 43170,
     },
     settings: {
       displayName: 'Target workstation',
       deviceId: 'device-target',
       dshHome: path.join(root, 'dsh-home'),
-      profile: 'should-not-be-stored-for-target',
+      profile: 'desktop',
       dshExecutable,
     },
     now: NOW,
   })
 
   assert.equal(config.role, 'target')
-  assert.equal(config.peerUrl, null)
+  assert.equal(config.peerUrl, 'http://192.168.50.10:43170')
   assert.equal(config.linkPort, 43170)
   assert.equal(config.listenHost, '0.0.0.0')
-  assert.equal(config.uiPort, 43171)
+  assert.equal(config.uiPort, 43160)
   assert.equal(config.dshExecutable, path.resolve(dshExecutable))
-  assert.equal(config.profile, null)
+  assert.equal(config.profile, 'desktop')
   assert.deepEqual(await readSetupConfig(stateDir), config)
 
   const spec = buildRoleLaunchSpec({ config, stateDir })
   assert.equal(spec.role, 'target')
-  assert.match(spec.entry, /[\\/]src[\\/]receiver-main\.js$/)
-  assert.equal(spec.args[spec.args.indexOf('--host') + 1], '0.0.0.0')
-  assert.equal(spec.args[spec.args.indexOf('--port') + 1], '43170')
-  assert.equal(spec.args[spec.args.indexOf('--ui-port') + 1], '43171')
+  assert.match(spec.entry, /[\\/]src[\\/]node-main\.js$/)
+  assert.equal(spec.args.includes('--host'), false)
+  assert.equal(spec.args.includes('--ui-port'), false)
   assert.equal(spec.args[spec.args.indexOf('--link-key-file') + 1], pairingKeyFilePath(stateDir))
   assert.equal(spec.args[spec.args.indexOf('--dsh-home') + 1], path.join(root, 'dsh-home'))
   assert.equal(spec.args[spec.args.indexOf('--dsh-executable') + 1], path.resolve(dshExecutable))
-  assert.equal(spec.localUrl, 'http://127.0.0.1:43171/')
-  assert.equal(spec.healthUrl, 'http://127.0.0.1:43171/api/target/status')
+  assert.equal(spec.localUrl, 'http://127.0.0.1:43160/')
+  assert.equal(spec.healthUrl, 'http://127.0.0.1:43160/api/health')
 })
 
-test('setup config rejects incomplete source pairing results and malformed files', async t => {
+test('legacy setup files are normalized to the symmetric schema with both directions', async t => {
+  const root = await makeRoot(t, 'dsh-warm-standby-setup-legacy-')
+  const stateDir = path.join(root, 'state')
+  await mkdir(stateDir, { recursive: true })
+  const legacy = {
+    schema: 'dsh-warm-standby/setup@1',
+    version: 1,
+    role: 'source',
+    displayName: 'Legacy source',
+    deviceId: 'device-source',
+    pairedAt: NOW.toISOString(),
+    linkKeyFile: path.join(stateDir, 'pairing-link-key.txt'),
+    peerUrl: 'http://192.168.50.20:43170',
+    uiPort: 43160,
+    dshHome: path.join(root, 'dsh-home'),
+    profile: 'desktop',
+    peer: {
+      role: 'target',
+      displayName: 'Legacy target',
+      deviceId: 'device-target',
+      address: '192.168.50.20',
+      linkPort: 43170,
+    },
+  }
+  await writeFile(setupFilePath(stateDir), JSON.stringify(legacy), 'utf8')
+  const config = await readSetupConfig(stateDir)
+  assert.equal(config.nodeId, 'source')
+  assert.equal(config.linkPort, 43170)
+  assert.equal(config.listenHost, '0.0.0.0')
+  assert.equal(config.relationshipId, deriveRelationshipId('device-source', 'device-target'))
+
+  const targetLegacy = {
+    ...legacy,
+    role: 'target',
+    peerUrl: null,
+    uiPort: 43171,
+    linkPort: 43170,
+    listenHost: '0.0.0.0',
+    peer: {
+      role: 'source',
+      displayName: 'Legacy source',
+      deviceId: 'device-source',
+      address: '192.168.50.10',
+    },
+  }
+  const targetDir = path.join(root, 'target-state')
+  await mkdir(targetDir, { recursive: true })
+  await writeFile(setupFilePath(targetDir), JSON.stringify(targetLegacy), 'utf8')
+  const targetConfig = await readSetupConfig(targetDir)
+  assert.equal(targetConfig.nodeId, 'target')
+  assert.equal(targetConfig.peerUrl, 'http://192.168.50.10:43170')
+  assert.equal(targetConfig.role, 'target')
+})
+
+test('setup config rejects incomplete pairing results and malformed files', async t => {
   const root = await makeRoot(t, 'dsh-warm-standby-setup-invalid-')
   const stateDir = path.join(root, 'state')
   await assert.rejects(

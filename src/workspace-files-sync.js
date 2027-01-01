@@ -148,7 +148,7 @@ export async function syncWorkspaceFilesToTarget({
   selectedOptionals = [],
   excludedWorkspaceIds = [],
   client,
-  sourceRole = null,
+  relationship = null,
   chunkBytes = null,
   maxFiles,
   onProgress = null,
@@ -166,7 +166,7 @@ export async function syncWorkspaceFilesToTarget({
   const begin = await client.workspaceFilesBegin({
     syncId,
     manifest,
-    sourceRole,
+    relationship,
     ...(typeof automation === 'string' && automation ? { automation } : {}),
   })
   const needed = Array.isArray(begin.neededDigests) ? begin.neededDigests : []
@@ -419,7 +419,7 @@ export class WorkspaceFilesStagingStore {
     return path.join(this.paths.objects, digest.slice(0, 2), digest)
   }
 
-  async begin({ syncId, manifest, sourceRole = null }) {
+  async begin({ syncId, manifest, relationship = null }) {
     const validated = validateManifest(manifest)
     const dir = this.uploadDir(syncId)
     try {
@@ -482,7 +482,7 @@ export class WorkspaceFilesStagingStore {
       neededDigests,
       neededSizes,
       reusedDigests,
-      sourceRole,
+      relationship,
       startedAt: new Date().toISOString(),
     }
     await writeFile(path.join(dir, 'plan.json'), JSON.stringify(plan, null, 2), 'utf8')
@@ -603,6 +603,7 @@ export class WorkspaceFilesStagingStore {
     const state = {
       schema: WORKSPACE_FILES_STAGING_SCHEMA,
       updatedAt: new Date().toISOString(),
+      relationship: plan.relationship ?? null,
       manifest: plan.manifest,
       summary: {
         workspaceCount: plan.manifest.workspaces.length,

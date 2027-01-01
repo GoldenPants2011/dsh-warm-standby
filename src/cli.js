@@ -7,11 +7,8 @@ import { APP_INFO } from './app-info.js'
 const here = path.dirname(fileURLToPath(import.meta.url))
 
 export const CLI_COMMANDS = Object.freeze({
-  setup: { script: 'launcher.js', summary: '单桌面入口：首次配对、启动已配对应用或历史终端重新配对' },
-  source: { script: 'main.js', summary: '启动本机源端应用与回环界面' },
-  target: { script: 'receiver-main.js', summary: '启动目标接收端与目标端回环界面' },
-  activate: { script: 'activate.js', summary: '执行受控激活；支持只写入与显式停源' },
-  failback: { script: 'failback.js', summary: '把活动写者从目标端回切到源端' },
+  setup: { script: 'launcher.js', summary: '单桌面入口：首次配对或启动已配对节点' },
+  node: { script: 'node-main.js', summary: '启动已配对节点的控制台与接收代理' },
   backfill: { script: 'backfill-projections.js', summary: '补缺失的会话标题投影缓存（要求 DSH 已停止）' },
   keygen: { script: 'link-keygen.js', summary: '生成 32 字节共享连接密钥' },
 })
@@ -34,8 +31,8 @@ function printUsage(stream = process.stdout) {
     '',
     '示例：',
     '  node src/cli.js keygen D:\\dsh-standby\\link-key.txt',
-    '  node src/cli.js source --peer-url http://<目标机地址>:43170 --link-key-file D:\\dsh-standby\\link-key.txt',
-    '  node src/cli.js activate --confirm --write-only',
+    '  node src/cli.js setup --state-dir D:\\dsh-standby',
+    '  node src/cli.js node --state-dir D:\\dsh-standby',
     '  npm link    # 可选：全局安装 dsh-warm-standby 命令',
   ].join('\n') + '\n')
 }

@@ -91,19 +91,7 @@ async function makeService(t, network, role, displayName, overrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), `dsh-warm-standby-onboarding-${role}-`))
   const stateDir = path.join(root, 'state')
   const pairedEvents = []
-  const { initialRoleState = null, ...serviceOverrides } = overrides
-  if (initialRoleState) {
-    await mkdir(stateDir, { recursive: true })
-    await writeFile(path.join(stateDir, 'role-state.json'), JSON.stringify({
-      schema: 'dsh-warm-standby/role-state@1',
-      localRole: role,
-      owner: initialRoleState.owner,
-      generation: initialRoleState.generation,
-      state: initialRoleState.state,
-      activationId: initialRoleState.activationId ?? null,
-      updatedAt: '2027-01-01T00:00:00.000Z',
-    }, null, 2), 'utf8')
-  }
+  const serviceOverrides = overrides
   const service = await createOnboardingService({
     stateDir,
     defaults: {
@@ -135,10 +123,6 @@ async function makeService(t, network, role, displayName, overrides = {}) {
   return { service, baseUrl, root, stateDir, pairedEvents }
 }
 
-async function readRoleState(instance) {
-  return JSON.parse(await readFile(path.join(instance.stateDir, 'role-state.json'), 'utf8'))
-}
-
 async function startPairServices(t, network, { sourceOverrides = {}, targetOverrides = {}, targetCount = 1 } = {}) {
   const source = await makeService(t, network, 'source', 'Source workstation', sourceOverrides)
   const targets = []
@@ -149,6 +133,12 @@ async function startPairServices(t, network, { sourceOverrides = {}, targetOverr
 }
 
 async function startDiscovery(instance, role, displayName, extra = {}) {
+  const before = await getState(instance)
+  if (!before.localPathsConfigured && before.localPaths?.entries?.length) {
+    const paths = Object.fromEntries(before.localPaths.entries.map(entry => [entry.key, entry.path]))
+    const saved = await api(instance.baseUrl, '/api/onboarding/paths', { method: 'POST', body: { paths } })
+    assert.equal(saved.status, 200, JSON.stringify(saved.payload))
+  }
   const result = await api(instance.baseUrl, '/api/onboarding/start', {
     method: 'POST',
     body: {
@@ -290,6 +280,10 @@ test('two terminals pair after mutual confirmation and exchange no long-term key
   assert.equal(targetConfig.peer.displayName, 'Source workstation')
   assert.equal(targetConfig.peer.address, '127.0.0.1')
   assert.equal(targetConfig.linkPort, 43170)
+  assert.equal(targetConfig.peerUrl, 'http://127.0.0.1:43170')
+  assert.equal(sourceConfig.peerUrl, 'http://127.0.0.1:43170')
+  assert.equal(sourceConfig.linkPort, 43170)
+  assert.equal(targetConfig.uiPort, 43160)
   assert.deepEqual(source.pairedEvents[0], sourceConfig)
   assert.deepEqual(target.pairedEvents[0], targetConfig)
 
@@ -297,16 +291,16 @@ test('two terminals pair after mutual confirmation and exchange no long-term key
   const targetKey = (await readFile(pairingKeyFilePath(target.stateDir), 'utf8')).trim()
   assert.equal(sourceKey, targetKey)
   assert.equal(Buffer.from(sourceKey, 'base64url').length, 32)
-  const sourceRole = await readRoleState(source)
-  const targetRole = await readRoleState(target)
-  assert.equal(sourceRole.localRole, 'source')
-  assert.equal(sourceRole.state, 'active')
-  assert.equal(sourceRole.owner, 'source')
-  assert.equal(sourceRole.generation, 1)
-  assert.equal(targetRole.localRole, 'target')
-  assert.equal(targetRole.state, 'standby')
-  assert.equal(targetRole.owner, 'source')
-  assert.equal(targetRole.generation, 1)
+  const sourceRelation = JSON.parse(await readFile(path.join(source.stateDir, 'relationship.json'), 'utf8'))
+  const targetRelation = JSON.parse(await readFile(path.join(target.stateDir, 'relationship.json'), 'utf8'))
+  assert.equal(sourceRelation.nodeId, 'source')
+  assert.equal(sourceRelation.activeNodeId, 'source')
+  assert.equal(sourceRelation.epoch, 1)
+  assert.equal(sourceRelation.handover, null)
+  assert.equal(targetRelation.nodeId, 'target')
+  assert.equal(targetRelation.activeNodeId, 'source')
+  assert.equal(targetRelation.epoch, 1)
+  assert.equal(sourceRelation.relationshipId, targetRelation.relationshipId)
   const serializedState = JSON.stringify(await getState(source))
   assert.equal(serializedState.includes(sourceKey), false)
   assert.equal(serializedState.includes('privateKey'), false)
@@ -452,222 +446,77 @@ test('a source can cancel a request after the target accepted but before the fin
   assert.equal(await readSetupConfig(target.stateDir), null)
 })
 
-test('a historical active source seeds a new target with generation 3 without rewriting its own role state', async t => {
+
+test('pairing requires local cache paths to be saved before broadcasting', async t => {
   const network = createMemoryNetwork()
-  const sourceHistory = { state: 'active', owner: 'source', generation: 3 }
-  const { source, targets, targetCandidates } = await discoverPair(t, network, {
-    sourceOverrides: { mode: 're-pair', initialRoleState: sourceHistory },
-  })
-  const [target] = targets
-  const sourceRoleBefore = await readRoleState(source)
-  const sourceState = await getState(source)
-  assert.equal(sourceState.terminal.kind, 'historical')
-  assert.equal(sourceState.terminal.fixedRole, 'source')
-  assert.deepEqual(sourceState.terminal.roleState, sourceHistory)
-  assert.equal(sourceState.local.role, 'source')
-  assert.equal(targetCandidates[0].terminalKind, 'new')
-  assert.equal(targetCandidates[0].compatible, true)
-
-  await requestFromSource(source, targetCandidates[0])
-  const request = await waitFor(async () => (await getState(target)).incomingRequests[0])
-  assert.equal(request.source.terminalKind, 'historical')
-  assert.deepEqual(request.source.roleState, sourceHistory)
-
-  const accepted = await api(target.baseUrl, '/api/onboarding/accept', {
+  const source = await makeService(t, network, 'source', 'Source workstation')
+  const refused = await api(source.baseUrl, '/api/onboarding/start', {
     method: 'POST',
-    body: { requestId: request.requestId },
-  })
-  assert.equal(accepted.status, 200, JSON.stringify(accepted.payload))
-  await waitFor(async () => (await getState(source)).pairing?.stage === 'accepted')
-  const confirmed = await api(source.baseUrl, '/api/onboarding/confirm', { method: 'POST', body: {} })
-  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.payload))
-  assert.equal(confirmed.payload.state.paired, true)
-  await waitFor(async () => (await getState(target)).paired === true)
-
-  assert.deepEqual(await readRoleState(source), sourceRoleBefore)
-  const targetRole = await readRoleState(target)
-  assert.equal(targetRole.localRole, 'target')
-  assert.equal(targetRole.state, 'standby')
-  assert.equal(targetRole.owner, 'source')
-  assert.equal(targetRole.generation, 3)
-  const sourceConfig = await readSetupConfig(source.stateDir)
-  const targetConfig = await readSetupConfig(target.stateDir)
-  assert.equal(sourceConfig.role, 'source')
-  assert.equal(targetConfig.role, 'target')
-  assert.equal(targetConfig.peer.displayName, 'Source workstation')
-  assert.equal(sourceConfig.peer.displayName, 'Target workstation')
-})
-
-test('a new source adopts the generation of a historical standby target without rewriting the target role state', async t => {
-  const network = createMemoryNetwork()
-  const targetHistory = { state: 'standby', owner: 'source', generation: 2 }
-  const { source, targets, targetCandidates } = await discoverPair(t, network, {
-    targetOverrides: { mode: 're-pair', initialRoleState: targetHistory },
-  })
-  const [target] = targets
-  const targetRoleBefore = await readRoleState(target)
-  const targetState = await getState(target)
-  assert.equal(targetState.terminal.kind, 'historical')
-  assert.equal(targetState.terminal.fixedRole, 'target')
-  assert.deepEqual(targetState.terminal.roleState, targetHistory)
-  assert.equal(targetCandidates[0].terminalKind, 'historical')
-  assert.deepEqual(targetCandidates[0].roleState, targetHistory)
-  assert.equal(targetCandidates[0].compatible, true)
-  const sourceState = await getState(source)
-  assert.equal(sourceState.terminal.kind, 'new')
-
-  await requestFromSource(source, targetCandidates[0])
-  const request = await waitFor(async () => (await getState(target)).incomingRequests[0])
-  assert.equal(request.source.terminalKind, 'new')
-  assert.equal(request.source.roleState, null)
-  const accepted = await api(target.baseUrl, '/api/onboarding/accept', {
-    method: 'POST',
-    body: { requestId: request.requestId },
-  })
-  assert.equal(accepted.status, 200, JSON.stringify(accepted.payload))
-  await waitFor(async () => (await getState(source)).pairing?.stage === 'accepted')
-  const confirmed = await api(source.baseUrl, '/api/onboarding/confirm', { method: 'POST', body: {} })
-  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.payload))
-  await waitFor(async () => (await getState(target)).paired === true)
-
-  const sourceRole = await readRoleState(source)
-  assert.equal(sourceRole.localRole, 'source')
-  assert.equal(sourceRole.state, 'active')
-  assert.equal(sourceRole.owner, 'source')
-  assert.equal(sourceRole.generation, 2)
-  assert.deepEqual(await readRoleState(target), targetRoleBefore)
-  assert.equal((await readSetupConfig(source.stateDir)).peer.displayName, 'Target workstation')
-  assert.equal((await readSetupConfig(target.stateDir)).peer.displayName, 'Source workstation')
-})
-
-test('a new target is not allowed to pair with a fenced historical source', async t => {
-  const network = createMemoryNetwork()
-  const { source, targets, targetCandidates } = await discoverPair(t, network, {
-    sourceOverrides: {
-      mode: 're-pair',
-      initialRoleState: { state: 'fenced', owner: 'source', generation: 3 },
-    },
-  })
-  const [target] = targets
-  const candidate = targetCandidates[0]
-  assert.equal(candidate.compatible, false)
-  assert.ok(candidate.compatibility.blockers.some(item => item.code === 'pairing_historical_source_not_active'))
-  const refused = await api(source.baseUrl, '/api/onboarding/request', {
-    method: 'POST',
-    body: { targetSessionId: candidate.sessionId },
+    body: { role: 'source', displayName: 'Source workstation', profile: 'desktop' },
   })
   assert.equal(refused.status, 409)
-  assert.equal(refused.payload.error, 'pairing_not_compatible')
-  assert.equal((await getState(target)).incomingRequests.length, 0)
-  assert.equal(await readSetupConfig(source.stateDir), null)
-  assert.equal(await readSetupConfig(target.stateDir), null)
+  assert.equal(refused.payload.error, 'pairing_local_paths_required')
+
+  const state = await getState(source)
+  assert.equal(state.localPathsConfigured, false)
+  const paths = Object.fromEntries(state.localPaths.entries.map(entry => [entry.key, entry.path]))
+  const saved = await api(source.baseUrl, '/api/onboarding/paths', { method: 'POST', body: { paths } })
+  assert.equal(saved.status, 200, JSON.stringify(saved.payload))
+  assert.equal(saved.payload.state.localPathsConfigured, true)
+
+  const started = await api(source.baseUrl, '/api/onboarding/start', {
+    method: 'POST',
+    body: { role: 'source', displayName: 'Source workstation', profile: 'desktop' },
+  })
+  assert.equal(started.status, 200, JSON.stringify(started.payload))
+  assert.equal(started.payload.state.discovery.active, true)
 })
 
-test('re-pair mode requires a valid historical role state and new mode refuses an existing one', async t => {
-  const network = createMemoryNetwork()
-  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-history-guard-'))
+test('pairing refuses a state directory that already has a relationship', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-onboarding-existing-'))
+  const stateDir = path.join(root, 'state')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(path.join(stateDir, 'relationship.json'), JSON.stringify({
+    schema: 'dsh-warm-standby/relationship@1',
+    nodeId: 'source',
+    relationshipId: 'pair-1',
+    activeNodeId: 'source',
+    epoch: 1,
+    handover: null,
+    updatedAt: new Date().toISOString(),
+  }), 'utf8')
   t.after(() => rm(root, { recursive: true, force: true }))
-  const stateDir = path.join(root, 'state')
-  const base = {
-    stateDir,
-    defaults: {
-      displayName: 'Guard fixture',
-      dshHome: path.join(root, 'dsh-home'),
-      profile: 'desktop',
-      dshExecutable: null,
-      executableDetected: false,
-    },
-    discoveryTransportFactory: network.factory,
-    checkPrivateLan: false,
-    localHost: '127.0.0.1',
-    pairingHost: '127.0.0.1',
-    pairingPort: 0,
-  }
   await assert.rejects(
-    () => createOnboardingService({ ...base, mode: 're-pair' }),
-    error => error.code === 'pairing_history_role_state_missing',
-  )
-  await mkdir(stateDir, { recursive: true })
-  await writeFile(path.join(stateDir, 'role-state.json'), JSON.stringify({
-    schema: 'dsh-warm-standby/role-state@1',
-    localRole: 'source',
-    owner: 'source',
-    generation: 3,
-    state: 'active',
-    activationId: null,
-    updatedAt: '2027-01-01T00:00:00.000Z',
-  }), 'utf8')
-  await assert.rejects(
-    () => createOnboardingService({ ...base, mode: 'new' }),
-    error => error.code === 'pairing_existing_role_state',
+    () => createOnboardingService({
+      stateDir,
+      mode: 'new',
+      defaults: { displayName: 'Existing node', dshHome: path.join(root, 'dsh-home'), profile: 'desktop' },
+      discoveryTransportFactory: () => { throw new Error('must not start discovery') },
+      checkPrivateLan: false,
+      localHost: '127.0.0.1',
+      pairingHost: '127.0.0.1',
+      pairingPort: 0,
+    }),
+    error => error.code === 'pairing_existing_relationship',
   )
 })
 
-test('re-pair mode accepts an existing pairing configuration without overwriting it before a new pairing completes', async t => {
-  const network = createMemoryNetwork()
-  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-history-setup-'))
+test('re-pair mode is refused while an existing relationship is present', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-onboarding-repair-'))
   const stateDir = path.join(root, 'state')
   await mkdir(stateDir, { recursive: true })
-  await writeFile(path.join(stateDir, 'role-state.json'), JSON.stringify({
-    schema: 'dsh-warm-standby/role-state@1',
-    localRole: 'source',
-    owner: 'source',
-    generation: 3,
-    state: 'active',
-    activationId: null,
-    updatedAt: '2027-01-01T00:00:00.000Z',
-  }), 'utf8')
-  const existingConfig = await writePairingSetupConfig({
-    stateDir,
-    role: 'source',
-    linkKey: randomBytes(32),
-    targetInvite: { linkPort: 43170 },
-    peer: {
-      role: 'target',
-      displayName: 'Old target',
-      deviceId: 'old-target',
-      address: '127.0.0.1',
-      linkPort: 43170,
-    },
-    settings: {
-      displayName: 'Historical source',
-      deviceId: 'historical-source',
-      dshHome: path.join(root, 'historical-dsh'),
-      profile: 'work',
-    },
-    now: new Date('2027-01-01T00:00:00.000Z'),
-  })
-  const service = await createOnboardingService({
-    stateDir,
-    mode: 're-pair',
-    defaults: {
-      displayName: 'Ignored default',
-      dshHome: path.join(root, 'default-dsh'),
-      profile: 'desktop',
-      dshExecutable: null,
-      executableDetected: false,
-    },
-    discoveryTransportFactory: network.factory,
-    checkPrivateLan: false,
-    localHost: '127.0.0.1',
-    pairingHost: '127.0.0.1',
-    pairingPort: 0,
-  })
-  t.after(async () => {
-    await service.stop()
-    await rm(root, { recursive: true, force: true })
-  })
-  const baseUrl = await service.listen()
-  const state = await getState({ baseUrl })
-  assert.equal(state.terminal.kind, 'historical')
-  assert.equal(state.terminal.fixedRole, 'source')
-  assert.equal(state.terminal.existingSetup, true)
-  assert.equal(state.terminal.existingPeer.displayName, 'Old target')
-  assert.equal(state.local.displayName, 'Historical source')
-  assert.equal(state.local.role, 'source')
-  assert.equal(state.local.profile, 'work')
-  assert.equal(state.local.dshHome, path.join(root, 'historical-dsh'))
-  assert.equal(state.role, null)
-  assert.deepEqual(await readSetupConfig(stateDir), existingConfig)
-  assert.equal((await getState({ baseUrl })).terminal.roleState.generation, 3)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await assert.rejects(
+    () => createOnboardingService({
+      stateDir,
+      mode: 're-pair',
+      defaults: { displayName: 'Existing node', dshHome: path.join(root, 'dsh-home'), profile: 'desktop' },
+      discoveryTransportFactory: () => { throw new Error('must not start discovery') },
+      checkPrivateLan: false,
+      localHost: '127.0.0.1',
+      pairingHost: '127.0.0.1',
+      pairingPort: 0,
+    }),
+    error => error.code === 'pairing_existing_relationship',
+  )
 })

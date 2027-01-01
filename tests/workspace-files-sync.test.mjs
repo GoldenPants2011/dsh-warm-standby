@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { LinkClient } from '../src/link-client.js'
 import { createReceiverServer } from '../src/receiver-server.js'
-import { createInitialRoleState } from '../src/role-state.js'
+import { prepareRelationshipPair, senderRelationship } from './helpers/relationship-fixture.mjs'
 import {
   buildWorkspaceFileManifest,
   readWorkspaceFilesStagingState,
@@ -47,11 +47,11 @@ function chunkPacket({ syncId, digest, offset, data }) {
   return packet
 }
 
-function fakeClient(store, sourceRole, chunkBytes = 16) {
+function fakeClient(store, relationship, chunkBytes = 16) {
   return {
     chunkBytes,
     async workspaceFilesBegin(payload) {
-      return store.begin({ ...payload, sourceRole })
+      return store.begin({ ...payload, relationship })
     },
     async sendWorkspaceObjectChunk({ syncId, digest, offset, data }) {
       return store.writeChunkPacket(chunkPacket({ syncId, digest, offset, data }))
@@ -100,11 +100,11 @@ test('workspace file sync uploads content-addressed objects and reuses unchanged
   const workspace = await createWorkspace(root)
   const stateDir = path.join(root, 'receiver-state')
   const store = new WorkspaceFilesStagingStore({ stateDir })
-  const sourceRole = createInitialRoleState('source')
+  const relationship = senderRelationship()
   const workspaces = [{ id: 'w1', title: 'Workspace one', path: workspace }]
-  const client = fakeClient(store, sourceRole, 16)
+  const client = fakeClient(store, relationship, 16)
 
-  const first = await syncWorkspaceFilesToTarget({ workspaces, client, sourceRole })
+  const first = await syncWorkspaceFilesToTarget({ workspaces, client, relationship })
   assert.equal(first.synced, true)
   assert.equal(first.files, 6)
   assert.equal(first.uploadedObjects, 5)
@@ -125,13 +125,13 @@ test('workspace file sync uploads content-addressed objects and reuses unchanged
     'SECRET=never-read\n',
   )
 
-  const second = await syncWorkspaceFilesToTarget({ workspaces, client, sourceRole })
+  const second = await syncWorkspaceFilesToTarget({ workspaces, client, relationship })
   assert.equal(second.uploadedObjects, 0)
   assert.equal(second.uploadedBytes, 0)
   assert.equal(second.reusedObjects, 5)
 
   await writeFile(path.join(workspace, 'src', 'app.js'), 'export const app = 2\n')
-  const third = await syncWorkspaceFilesToTarget({ workspaces, client, sourceRole })
+  const third = await syncWorkspaceFilesToTarget({ workspaces, client, relationship })
   assert.equal(third.uploadedObjects, 1)
   assert.equal(third.files, 6)
   const oldDigest = sha256(Buffer.from('export const app = 1\n'))
@@ -152,7 +152,7 @@ test('workspace file staging accepts gitignored paths, rejects traversal and det
   const { manifest } = await buildWorkspaceFileManifest({
     workspaces: [{ id: 'w1', title: 'Workspace one', path: workspace }],
   })
-  const sourceRole = createInitialRoleState('source')
+  const relationship = senderRelationship()
   for (const relativePath of ['.git/config', '.env', 'node_modules/pkg/index.js', 'src/secret.pem']) {
     assert.equal(safeWorkspaceFileRelativePath(relativePath), relativePath)
   }
@@ -160,12 +160,12 @@ test('workspace file staging accepts gitignored paths, rejects traversal and det
     const tampered = JSON.parse(JSON.stringify(manifest))
     tampered.workspaces[0].files[0].relativePath = relativePath
     await assert.rejects(
-      () => store.begin({ syncId: `sync-bad-${Math.random().toString(36).slice(2, 10)}`, manifest: tampered, sourceRole }),
+      () => store.begin({ syncId: `sync-bad-${Math.random().toString(36).slice(2, 10)}`, manifest: tampered, relationship }),
       error => error instanceof WorkspaceFilesSyncError,
     )
   }
   const syncId = 'sync-tamper-1'
-  const begun = await store.begin({ syncId, manifest, sourceRole })
+  const begun = await store.begin({ syncId, manifest, relationship })
   const digest = begun.neededDigests[0]
   const size = manifest.workspaces[0].files.find(file => file.sha256 === digest).sizeBytes
   await store.writeChunk({ syncId, digest, offset: 0, data: Buffer.alloc(size, 9) })
@@ -182,11 +182,11 @@ test('workspace file sync creates and verifies zero-byte objects', async t => {
   await writeFile(path.join(workspace, 'src', 'empty.txt'), Buffer.alloc(0))
   const stateDir = path.join(root, 'receiver-state')
   const store = new WorkspaceFilesStagingStore({ stateDir })
-  const sourceRole = createInitialRoleState('source')
+  const relationship = senderRelationship()
   const result = await syncWorkspaceFilesToTarget({
     workspaces: [{ id: 'w1', title: 'Workspace one', path: workspace }],
-    client: fakeClient(store, sourceRole, 16),
-    sourceRole,
+    client: fakeClient(store, relationship, 16),
+    relationship,
   })
   assert.equal(result.synced, true)
   assert.equal(result.files, 7)
@@ -204,12 +204,12 @@ test('receiver keeps the upload plan in memory across chunks and clears it after
   await writeFile(path.join(workspace, 'only.txt'), content)
   const stateDir = path.join(root, 'receiver-state')
   const store = new WorkspaceFilesStagingStore({ stateDir })
-  const sourceRole = createInitialRoleState('source')
+  const relationship = senderRelationship()
   const { manifest } = await buildWorkspaceFileManifest({
     workspaces: [{ id: 'w1', title: 'Workspace one', path: workspace }],
   })
   const syncId = 'sync-plan-cache-1'
-  const begun = await store.begin({ syncId, manifest, sourceRole })
+  const begun = await store.begin({ syncId, manifest, relationship })
   assert.equal(begun.neededDigests.length, 1)
   const planFile = path.join(store.uploadDir(syncId), 'plan.json')
   await rename(planFile, `${planFile}.moved`)
@@ -229,14 +229,14 @@ test('resumed objects from an interrupted upload are verified and committed into
   const workspace = await createWorkspace(root)
   const stateDir = path.join(root, 'receiver-state')
   const store = new WorkspaceFilesStagingStore({ stateDir })
-  const sourceRole = createInitialRoleState('source')
+  const relationship = senderRelationship()
   const { manifest, sourceFiles } = await buildWorkspaceFileManifest({
     workspaces: [{ id: 'w1', title: 'Workspace one', path: workspace }],
   })
   const dataByDigest = new Map()
   for (const file of sourceFiles) dataByDigest.set(file.sha256, await readFile(file.sourcePath))
 
-  const first = await store.begin({ syncId: 'sync-interrupted-1', manifest, sourceRole })
+  const first = await store.begin({ syncId: 'sync-interrupted-1', manifest, relationship })
   const resumedDigest = first.neededDigests[0]
   await store.writeChunk({
     syncId: 'sync-interrupted-1',
@@ -245,7 +245,7 @@ test('resumed objects from an interrupted upload are verified and committed into
     data: dataByDigest.get(resumedDigest),
   })
 
-  const second = await store.begin({ syncId: 'sync-resumed-2', manifest, sourceRole })
+  const second = await store.begin({ syncId: 'sync-resumed-2', manifest, relationship })
   assert.equal(second.neededDigests.includes(resumedDigest), false)
   for (const digest of second.neededDigests) {
     await store.writeChunk({
@@ -273,7 +273,8 @@ test('workspace file sync works over the encrypted link endpoints', async t => {
   const stateDir = path.join(root, 'receiver-state')
   await mkdir(stateDir, { recursive: true })
   const linkKey = randomBytes(32)
-  const server = createReceiverServer({ stateDir, linkKey })
+  const pair = await prepareRelationshipPair({ noStoreStateDir: stateDir })
+  const server = createReceiverServer({ stateDir, linkKey, relationshipStore: pair.receiverRelationshipStore })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -281,12 +282,12 @@ test('workspace file sync works over the encrypted link endpoints', async t => {
   t.after(() => new Promise(resolve => server.close(() => resolve())))
   const baseUrl = `http://127.0.0.1:${server.address().port}`
   const client = new LinkClient({ baseUrl, key: linkKey, chunkBytes: 32 })
-  const sourceRole = createInitialRoleState('source')
+  const { sender: relationship } = pair
   const result = await syncWorkspaceFilesToTarget({
     workspaces: [{ id: 'w1', title: 'Workspace one', path: workspace }],
     selectedOptionals: ['w1::bigdir'],
     client,
-    sourceRole,
+    relationship,
   })
   assert.equal(result.synced, true)
   assert.equal(result.files, 6)

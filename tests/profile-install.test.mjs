@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { createInitialRoleState } from '../src/role-state.js'
+import { senderRelationship } from './helpers/relationship-fixture.mjs'
 import { installStagedProfile, readProfileInstallation, ProfileInstallError } from '../src/profile-install.js'
 import {
   ProfileStagingStore,
@@ -33,11 +33,11 @@ async function createSourceProfile(root) {
   return profileDir
 }
 
-function fakeClient(store, sourceRole) {
+function fakeClient(store, relationship) {
   return {
     chunkBytes: 7,
     async profileBegin(payload) {
-      return store.begin({ ...payload, sourceRole })
+      return store.begin({ ...payload, relationship })
     },
     async sendProfileChunk({ syncId, relativePath, offset, data }) {
       const header = Buffer.from(JSON.stringify({ protocol: 1, syncId, relativePath, offset }), 'utf8')
@@ -57,8 +57,8 @@ async function stageAndCreateTarget(root) {
   const profileDir = await createSourceProfile(root)
   const stateDir = path.join(root, 'receiver-state')
   const store = new ProfileStagingStore({ stateDir })
-  const sourceRole = createInitialRoleState('source')
-  const staged = await syncProfileToTarget({ profileDir, client: fakeClient(store, sourceRole), sourceRole })
+  const relationship = senderRelationship()
+  const staged = await syncProfileToTarget({ profileDir, client: fakeClient(store, relationship), relationship })
   const dshHome = path.join(root, 'target-dsh')
   const targetProfile = path.join(dshHome, 'profiles', 'desktop')
   await mkdir(path.join(targetProfile, 'node_modules', 'old-plugin'), { recursive: true })

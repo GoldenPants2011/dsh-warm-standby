@@ -25,14 +25,13 @@ const DEFAULT_HELP = [
   '',
   '选项：',
   '  --state-dir <目录>  使用指定的状态目录（默认 DSH_STANDBY_STATE_DIR 或本机应用数据目录）',
-  '  --pair-existing     历史终端重新配对：读取已有角色状态，显式进入局域网配对模式',
+  '  --pair-existing     已弃用：已有关系的终端不能直接重新配对',
   '  --no-open           不自动打开浏览器（诊断/自动化使用）',
   '  --help              显示本帮助',
   '',
-  '首次在该状态目录启动时，会打开局域网配对向导；配对完成后自动启动源端或目标端。',
-  '已有配对配置时，直接启动本机角色并打开对应界面。',
-  '使用 --pair-existing 时，可以把已有配置/角色状态的历史终端作为配对的一方，与新终端互相发现。',
-  '已有手动配置（存在 role-state.json 但没有 setup.json）的状态目录不会被自动覆盖，请继续使用原来的启动方式。',
+  '首次在该状态目录启动时，会打开局域网配对向导；配对完成后自动启动本机节点（控制台 + 接收代理）。',
+  '已有配对配置时，直接启动本机节点并打开控制台；控制台跟随当前 active 节点，待命节点只读。',
+  '需要重新配对时，请先解除旧关系并停止两端 DSH，再使用全新的状态目录完成首次配对。',
   '',
   '桌面快捷方式可使用脚本 scripts/install-desktop-entry.ps1 创建。',
 ].join('\n')
@@ -181,18 +180,13 @@ export async function launchRole({
   await readLinkKey(config.linkKeyFile)
   if (await isHttpReady(spec.healthUrl)) {
     if (!allowExisting) {
-      throw new Error(`${spec.role === 'source' ? '源端' : '目标端'}界面端口上已有应用实例在运行；请先关闭它，再重新双击桌面入口。`)
+      throw new Error('控制台端口上已有应用实例在运行；请先关闭它，再重新双击桌面入口。')
     }
     if (!noOpen) openUrl(spec.localUrl)
     return { alreadyRunning: true, child: null, spec }
   }
-  if (spec.role === 'source') {
-    const hasRoleState = await fileExists(path.join(path.resolve(stateDir), 'role-state.json'))
-    if (!hasRoleState) {
-      const { host, port } = parsePeerAddress(config.peerUrl)
-      await waitForTcp(host, port, { timeoutMs: targetWaitMs })
-    }
-  }
+  // Both nodes run the same console + receiver process; no peer is required
+  // before startup. If the peer is offline the console simply reports it.
   const child = spawn(process.execPath, [spec.entry, ...spec.args], {
     stdio: 'inherit',
     windowsHide: false,
@@ -286,37 +280,20 @@ async function main(argv = process.argv.slice(2)) {
     return
   }
 
-  const roleStateFile = path.join(stateDir, 'role-state.json')
   if (pairExisting) {
-    if (!config && !(await fileExists(roleStateFile))) {
-      throw new Error(`没有找到可重新配对的历史终端配置（${roleStateFile} 或 ${setupFilePath(stateDir)}）。`)
-    }
-    const healthUrls = []
-    if (config) {
-      healthUrls.push(config.role === 'source'
-        ? `http://127.0.0.1:${config.uiPort}/api/health`
-        : `http://127.0.0.1:${config.uiPort}/api/target/status`)
-    } else {
-      healthUrls.push('http://127.0.0.1:43160/api/health', 'http://127.0.0.1:43171/api/target/status')
-    }
-    for (const healthUrl of healthUrls) {
-      if (await isHttpReady(healthUrl)) {
-        throw new Error('检测到本机角色应用仍在运行。请先关闭当前应用窗口，再使用 --pair-existing 进入重新配对模式。')
-      }
-    }
+    throw new Error('当前版本不支持直接重新配对已有关系的终端。请先解除配对并停止两端 DSH，再使用全新的状态目录完成首次配对。')
   }
 
-  if (!pairExisting && await fileExists(roleStateFile)) {
+  if (await fileExists(path.join(stateDir, 'role-state.json'))) {
     throw new Error(
-      `状态目录 ${stateDir} 中已有手动配置的角色状态，但没有新的配对配置（${setupFilePath(stateDir)}）。`
-      + ' 为避免改动正在使用的所有权状态，本入口不会自动覆盖它。请继续使用原来的启动方式；'
-      + ' 如需与新终端重新配对，请先关闭本机应用并使用 --pair-existing；如需首次配对，请指定一个全新的 --state-dir。',
+      `状态目录 ${stateDir} 中只有旧的角色状态，没有新的配对配置（${setupFilePath(stateDir)}）。`
+      + ' 请保留现场并核对/迁移旧关系；如需首次配对，请指定一个全新的 --state-dir。',
     )
   }
 
   activeOnboarding = await createOnboardingService({
     stateDir,
-    mode: pairExisting ? 're-pair' : 'new',
+    mode: 'new',
   })
   activeOnboarding.setOnPaired(async pairedConfig => {
     try {

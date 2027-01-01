@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { readActivationBackup } from './activation-backup.js'
-import { probeTargetSystem } from './activation-preflight.js'
+import { probeTargetSystem } from './process-probe.js'
 import { readWorkspaceFilesStagingState } from './workspace-files-sync.js'
 
 export const WORKSPACE_FILES_APPLY_PLAN_SCHEMA = 'dsh-warm-standby/workspace-files-apply-plan@1'

@@ -28,7 +28,13 @@ const TARGET_KEYS = [
   { key: 'activationBackupsDir', label: '激活前备份目录', relative: 'activation-backups', kind: 'temp' },
 ]
 
+const NODE_KEYS = [
+  ...SOURCE_KEYS,
+  ...TARGET_KEYS.filter(item => item.key !== 'logsDir'),
+]
+
 export function standbyPathDefinitions(side) {
+  if (side === 'node') return NODE_KEYS
   return side === 'target' ? TARGET_KEYS : SOURCE_KEYS
 }
 

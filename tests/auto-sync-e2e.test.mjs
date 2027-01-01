@@ -6,12 +6,13 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { writeAutoSyncConfig } from '../src/auto-sync.js'
+import { createNodeConsole } from '../src/console-server.js'
 import { createReceiverServer } from '../src/receiver-server.js'
-import { createInitialRoleState } from '../src/role-state.js'
-import { createStandbyServer } from '../src/server.js'
+import { RelationshipStore } from '../src/relationship.js'
+import { createStandbyGuard } from '../src/standby-guard.js'
 import { readStagingState } from '../src/staging-engine.js'
 import { readWorkspaceFilesStagingState } from '../src/workspace-files-sync.js'
-import { createTargetStartupGuard } from '../src/target-startup-guard.js'
+import { prepareRelationshipPair } from './helpers/relationship-fixture.mjs'
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
 
@@ -47,7 +48,7 @@ async function listen(server) {
   return server.address().port
 }
 
-test('auto-sync end to end: both switches, quiet window, target guard double confirmation', { timeout: 40000 }, async t => {
+test('auto-sync end to end: active pushes to the standby snapshot and the standby guard is detection-only', { timeout: 40000 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-auto-e2e-'))
   t.after(() => rm(root, { recursive: true, force: true }))
 
@@ -93,50 +94,31 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   await mkdir(sourceStateDir, { recursive: true })
   await mkdir(targetStateDir, { recursive: true })
   await mkdir(targetStagingDir, { recursive: true })
-  await writeFile(
-    path.join(sourceStateDir, 'role-state.json'),
-    JSON.stringify(createInitialRoleState('source'), null, 2),
-  )
-  await writeFile(
-    path.join(targetStateDir, 'role-state.json'),
-    JSON.stringify(createInitialRoleState('target'), null, 2),
-  )
+  const pair = await prepareRelationshipPair({ noStoreStateDir: targetStateDir })
+  const sourceStore = new RelationshipStore({ stateDir: sourceStateDir, nodeId: 'source' })
+  await sourceStore.write(pair.senderState)
   await writeAutoSyncConfig(sourceStateDir, { enabled: true, pollMs: 500, quietMs: 1000 })
-  await writeAutoSyncConfig(targetStateDir, { enabled: true })
   const linkKey = randomBytes(32)
   const keyFile = path.join(root, 'link-key.txt')
   await writeFile(keyFile, `${linkKey.toString('base64url')}\n`, 'utf8')
 
   let targetProcessCount = 0
-  let guardRole = createInitialRoleState('target')
-  const guard = createTargetStartupGuard({
-    stateDir: targetStateDir,
-    stagingDir: targetStagingDir,
-    readRole: async () => guardRole,
+  const guard = createStandbyGuard({
+    relationshipStore: pair.receiverRelationshipStore,
     probe: async () => ({ dshProcessCount: targetProcessCount }),
-    readLocalStagingUpdatedAt: async () => {
-      const state = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
-      return state?.updatedAt ?? null
-    },
-    readLocalWorkspaceFilesUpdatedAt: async () => {
-      const state = await readWorkspaceFilesStagingState(targetStateDir)
-      return state?.updatedAt ?? null
-    },
-    now: () => new Date(),
-    sleep: async () => {},
-    confirmDelayMs: 1,
     log: async () => {},
   })
   const receiver = createReceiverServer({
     stateDir: targetStateDir,
     stagingDir: targetStagingDir,
     linkKey,
-    startupGuard: guard,
+    relationshipStore: pair.receiverRelationshipStore,
+    guard,
   })
   const receiverPort = await listen(receiver)
   t.after(() => new Promise(resolve => receiver.close(() => resolve())))
 
-  const sourceServer = createStandbyServer({
+  const sourceServer = createNodeConsole({
     detectionOptions: {
       homeDir: root,
       dshHome: sourceDshHome,
@@ -144,6 +126,8 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
       discoverExecutable: false,
     },
     stateDir: sourceStateDir,
+    nodeId: 'source',
+    relationshipStore: sourceStore,
     peerUrl: `http://127.0.0.1:${receiverPort}`,
     linkKeyFile: keyFile,
     autoSync: true,
@@ -161,81 +145,52 @@ test('auto-sync end to end: both switches, quiet window, target guard double con
   assert.equal(firstStatus.parts.workspaceFiles.targetUpdatedAt != null, true)
   const firstStaging = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
   assert.equal(firstStaging.manifest.sessions.count, 1)
+  assert.equal(firstStaging.relationship.relationshipId, pair.sender.relationshipId)
+  assert.equal(firstStaging.relationship.nodeId, 'source')
+  assert.equal(firstStaging.relationship.epoch, 1)
   const firstWorkspace = await readWorkspaceFilesStagingState(targetStateDir)
   assert.equal(firstWorkspace.summary.fileCount, 1)
-  assert.equal(firstStatus.targetAutoSyncEnabled, true)
+  assert.equal(firstWorkspace.relationship.relationshipId, pair.sender.relationshipId)
 
-  await waitFor(() => guard.getHeartbeat() != null, 'source heartbeat at target')
   let guardStatus = await guard.checkNow()
-  assert.equal(guardStatus.state, 'dsh_stopped')
-  assert.equal(guardStatus.ready, false)
-  assert.equal(guardStatus.source.sync.synced, true)
-  assert.ok(guardStatus.blockers.some(item => item.code === 'target_role_not_active'))
-  assert.ok(guardStatus.blockers.some(item => item.code === 'source_role_not_fenced'))
-
+  assert.equal(guardStatus.state, 'standby_dsh_stopped')
+  assert.equal(guardStatus.ready, true)
   targetProcessCount = 1
   guardStatus = await guard.checkNow()
-  assert.equal(guardStatus.state, 'dsh_running_unsafe')
+  assert.equal(guardStatus.state, 'standby_dsh_running')
   assert.equal(guardStatus.ready, false)
-  assert.ok(guardStatus.blockers.some(item => item.code === 'target_role_not_active'))
-  assert.ok(guardStatus.blockers.some(item => item.code === 'source_role_not_fenced'))
+  assert.ok(guardStatus.blockers.some(item => item.code === 'standby_dsh_running'))
+  targetProcessCount = 0
 
-  await writeAutoSyncConfig(targetStateDir, { enabled: false })
-  await waitFor(() => {
-    const status = sourceServer.autoSync.getStatus()
-    return status.reason === 'target_auto_sync_disabled' ? status : null
-  }, 'source pause after target switch off')
+  // Old activation/stage-lock artifacts must no longer block the snapshot sync.
+  await writeFile(path.join(targetStateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  await writeFile(path.join(targetStateDir, 'activation-apply-run.json'), '{}', 'utf8')
   const beforeUpdatedAt = firstStaging.updatedAt
   await appendFile(sessionFile, frame({ seq: 2 }))
   await writeFile(path.join(workspaceDir, 'hello.txt'), 'hello v2', 'utf8')
-  await sleep(2300)
-  const pausedStaging = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
-  assert.equal(pausedStaging.updatedAt, beforeUpdatedAt)
-  assert.equal(sourceServer.autoSync.getStatus().reason, 'target_auto_sync_disabled')
-
-  await writeAutoSyncConfig(targetStateDir, { enabled: true })
   await waitFor(async () => {
     const status = sourceServer.autoSync.getStatus()
     const staging = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
     return status.state === 'synced' && staging.updatedAt !== beforeUpdatedAt ? status : null
-  }, 'second idle auto-sync after target switch on')
+  }, 'second idle auto-sync')
   const secondStaging = await readStagingState({ stateDir: targetStateDir, stagingDir: targetStagingDir })
   assert.equal(secondStaging.manifest.sessions.count, 1)
   assert.equal(secondStaging.manifest.sessions.totalFrames, 3)
   const secondWorkspace = await readWorkspaceFilesStagingState(targetStateDir)
   assert.notEqual(secondWorkspace.updatedAt, firstWorkspace.updatedAt)
-  assert.equal(secondWorkspace.summary.fileCount, 1)
   assert.equal(secondWorkspace.summary.totalBytes, 8)
 
-  await waitFor(() => {
-    const status = sourceServer.autoSync.getStatus()
-    return status.synced === true && status.heartbeat.lastSentAt ? status : null
-  }, 'synced heartbeat after second cycle')
-  const syncedHeartbeat = guard.getHeartbeat()
+  const manual = await fetch(`${sourceBaseUrl}/api/staging/sync`, { method: 'POST' })
+  assert.equal(manual.status, 200)
+  assert.equal((await manual.json()).result.unchanged, true)
+  const baseline = await fetch(`${sourceBaseUrl}/api/baseline`, { method: 'POST' })
+  assert.equal(baseline.status, 404)
 
-  await writeFile(path.join(targetStateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
-  await waitFor(() => {
-    const status = sourceServer.autoSync.getStatus()
-    return status.reason === 'target_flow_locked' ? status : null
-  }, 'auto-sync paused by target stage lock')
-  const lockedSync = await fetch(`${sourceBaseUrl}/api/staging/sync`, { method: 'POST' })
-  assert.equal(lockedSync.status, 409)
-  assert.equal((await lockedSync.json()).error, 'stage_locked')
-  const lockedBaseline = await fetch(`${sourceBaseUrl}/api/baseline`, { method: 'POST' })
-  assert.equal(lockedBaseline.status, 409)
-  assert.equal((await lockedBaseline.json()).error, 'stage_locked')
-  const lockedRun = await fetch(`${sourceBaseUrl}/api/auto-sync/run`, { method: 'POST' })
-  assert.equal(lockedRun.status, 409)
-  assert.equal((await lockedRun.json()).error, 'stage_locked')
-
-  sourceServer.autoSync.stop()
-  guardRole = { ...createInitialRoleState('target'), state: 'active', owner: 'target', generation: 2 }
-  await guard.noteSourceStatus({
-    ...syncedHeartbeat,
-    sourceRole: { ...(syncedHeartbeat.sourceRole ?? {}), state: 'fenced', owner: 'target', generation: 2 },
-  })
-  targetProcessCount = 1
-  guardStatus = await guard.checkNow()
-  assert.equal(guardStatus.state, 'dsh_running_ready')
-  assert.equal(guardStatus.blockers.length, 0)
+  await sourceServer.refreshPeerStatus()
+  const status = await (await fetch(`${sourceBaseUrl}/api/status`)).json()
+  assert.equal(status.localIsActive, true)
+  assert.equal(status.canControl, true)
+  assert.equal(status.peer.online, true)
+  assert.equal(status.peer.status.staging.exists, true)
+  assert.equal(status.pair.ok, true)
 })

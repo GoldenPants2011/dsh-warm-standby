@@ -1,32 +1,35 @@
+import { randomUUID } from 'node:crypto'
+import { cp, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import { ActivationApplyError, applyActivationDshData } from './activation-apply.js'
-import { collectTargetPreflight, probeTargetSystem } from './activation-preflight.js'
+import { ActivationBackupError, createActivationBackup, readActivationBackup } from './activation-backup.js'
+import { probeTargetSystem } from './process-probe.js'
 import { APP_INFO } from './app-info.js'
-import { readAutoSyncConfig } from './auto-sync.js'
+import { BackupCleanupError, cleanupTargetBackups, inspectTargetBackups } from './backup-inventory.js'
 import { getActivityLogger } from './activity-log.js'
 import { deriveLinkKeys, LinkError, openLinkPayload, sealLinkPayload } from './link-crypto.js'
+import { loadPathMappingView, PathMappingError, PathMappingStore } from './path-mapping.js'
+import { ProfileInstallError, installStagedProfile } from './profile-install.js'
+import { ProfileStagingStore, ProfileSyncError, readProfileStagingState } from './profile-sync.js'
 import {
-  computeFlowActionLocks,
-  computeFlowStageIndex,
-  mirrorSourceRole,
-  readTargetFlowArtifacts,
-} from './flow-stage.js'
-import { loadPathMappingView, PathMappingStore } from './path-mapping.js'
-import { ProfileStagingStore, ProfileSyncError } from './profile-sync.js'
-import { claimTargetOwnership, RoleFlipError } from './role-flip.js'
-import { demoteTargetOwnership, RoleFailbackError } from './role-failback.js'
-import {
-  evaluateRolePair,
-  evaluateStagingGuard,
-  RoleStateStore,
-  roleStateSummary,
-} from './role-state.js'
-import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging-engine.js'
-import { resolveStandbyPaths } from './standby-paths.js'
-import { WorkspaceFilesStagingStore, WorkspaceFilesSyncError } from './workspace-files-sync.js'
-import { applyWorkspaceFilePlan, WorkspaceFilesApplyError } from './workspace-files-apply.js'
+  evaluateRelationshipPair,
+  evaluateStandbySender,
+  planRelationshipReconciliation,
+  RelationshipError,
+  relationshipSummary,
+} from './relationship.js'
 import { createOperationTracker } from './operation-progress.js'
+import { createSessionAlignmentPreviewController } from './session-alignment-preview.js'
+import { LINK_PROTOCOL_VERSION, ReceiverError, StagingReceiver } from './staging-engine.js'
+import { describeStandbyPaths, resolveStandbyPaths } from './standby-paths.js'
+import {
+  WorkspaceFilesStagingStore,
+  WorkspaceFilesSyncError,
+  readWorkspaceFilesStagingState,
+} from './workspace-files-sync.js'
+import { applyWorkspaceFilePlan, WorkspaceFilesApplyError } from './workspace-files-apply.js'
+import { acceptPromotion } from './relationship.js'
 
 const PURPOSE_BY_PATH = new Map([
   ['/api/link/ping', 'ping'],
@@ -41,13 +44,21 @@ const PURPOSE_BY_PATH = new Map([
   ['/api/link/workspace-files/begin', 'workspace-files-begin'],
   ['/api/link/workspace-files/chunk', 'workspace-object-chunk'],
   ['/api/link/workspace-files/finish', 'workspace-files-finish'],
-  ['/api/link/activation-preflight', 'activation-preflight'],
-  ['/api/link/activation/claim', 'activation-claim'],
-  ['/api/link/activation/failback', 'activation-failback'],
-  ['/api/link/activation/cancel-fence', 'activation-fence-cancel'],
-  ['/api/link/activation/apply-workspace-files', 'activation-workspace-apply'],
-  ['/api/link/activation/apply-dsh-data', 'activation-dsh-apply'],
+  ['/api/link/standby/status', 'standby-status'],
+  ['/api/link/standby/mapping', 'standby-mapping'],
+  ['/api/link/standby/preview', 'standby-preview'],
+  ['/api/link/standby/backup', 'standby-backup'],
+  ['/api/link/standby/refresh-workspace-files', 'standby-refresh-workspace-files'],
+  ['/api/link/standby/refresh-dsh-data', 'standby-refresh-dsh-data'],
+  ['/api/link/standby/backups', 'standby-backups'],
+  ['/api/link/promotion/commit', 'promotion-commit'],
 ])
+
+export const STANDBY_REFRESH_SCHEMA = 'dsh-warm-standby/standby-refresh@1'
+const STANDBY_REFRESH_FILE = 'standby-refresh.json'
+const PEER_STATE_FILE = 'peer-state.json'
+const WORKSPACE_STATE_FILE = 'workspace-files-staging-state.json'
+const PROFILE_STATE_FILE = 'profile-staging-state.json'
 
 function sendJson(response, statusCode, value) {
   const payload = Buffer.from(JSON.stringify(value))
@@ -90,35 +101,114 @@ function parseJsonPayload(buffer) {
   }
 }
 
+async function exists(target) {
+  try {
+    await stat(target)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function moveToArchive(source, destination) {
+  if (!(await exists(source))) return false
+  await mkdir(path.dirname(destination), { recursive: true })
+  try {
+    await rename(source, destination)
+  } catch (error) {
+    if (error.code === 'EXDEV') {
+      await cp(source, destination, { recursive: true, force: true })
+      await rm(source, { recursive: true, force: true })
+    } else if (error.code === 'ENOENT') {
+      return false
+    } else {
+      throw error
+    }
+  }
+  await mkdir(source, { recursive: true })
+  return true
+}
+
+function sameRelationship(recorded, sender) {
+  return Boolean(recorded && sender
+    && recorded.relationshipId === sender.relationshipId
+    && recorded.nodeId === sender.nodeId
+    && recorded.epoch === sender.epoch)
+}
+
+async function readStandbyRefresh(stateDir) {
+  try {
+    const parsed = JSON.parse((await readFile(path.join(path.resolve(stateDir), STANDBY_REFRESH_FILE), 'utf8')).replace(/^\uFEFF/, ''))
+    if (!parsed || parsed.schema !== STANDBY_REFRESH_SCHEMA) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+async function writeStandbyRefresh(stateDir, record) {
+  const file = path.join(path.resolve(stateDir), STANDBY_REFRESH_FILE)
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
+  await rename(temporary, file)
+}
+
+function newRefreshRecord(relationship) {
+  return {
+    schema: STANDBY_REFRESH_SCHEMA,
+    relationshipId: relationship.relationshipId,
+    activeNodeId: relationship.nodeId,
+    epoch: relationship.epoch,
+    parts: {},
+    updatedAt: null,
+  }
+}
+
 export function createReceiverServer({
   stateDir,
   stagingDir = null,
+  nodeId = 'target',
+  relationshipStore,
   linkKey,
   maxBodyBytes = 64 * 1024 * 1024,
-  roleStateStore = null,
   dshHome = null,
   dshExecutable = null,
+  profileName = null,
   systemProbe = null,
   pathMappingStore = null,
   standbyPaths = null,
   progress = null,
-  startupGuard = null,
+  guard = null,
 }) {
   if (!stateDir) throw new Error('stateDir is required')
-  const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
+  if (!relationshipStore) throw new Error('relationshipStore is required')
+  if (!linkKey) throw new Error('linkKey is required')
+  const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'node', stagingDirOverride: stagingDir })
   const receiver = new StagingReceiver({
     stateDir,
     stagingDir: paths.effective.stagingDir,
     batchesDir: paths.effective.stagingBatchesDir,
   })
   const keys = deriveLinkKeys(linkKey)
-  const roleStore = roleStateStore ?? new RoleStateStore({ stateDir, localRole: 'target' })
+  const localNode = nodeId
+  const openKey = localNode === 'target' ? keys.sourceToTarget : keys.targetToSource
+  const sealKey = localNode === 'target' ? keys.targetToSource : keys.sourceToTarget
   const mappingStore = pathMappingStore ?? new PathMappingStore({ stateDir })
   const mappingView = state => loadPathMappingView({ store: mappingStore, stagingState: state })
   const profileStore = new ProfileStagingStore({ stateDir, stagingRoot: paths.effective.profileStagingDir })
   const workspaceFilesStore = new WorkspaceFilesStagingStore({ stateDir, rootDir: paths.effective.workspaceFilesStagingDir })
-  const activityLog = getActivityLogger({ stateDir, app: 'target', logsDir: paths.effective.logsDir })
+  const activityLog = getActivityLogger({ stateDir, app: 'node', logsDir: paths.effective.logsDir })
   const operations = progress ?? createOperationTracker()
+  const sessionPreview = createSessionAlignmentPreviewController({
+    receiver,
+    stateDir,
+    loadMappingView: mappingView,
+    previewRoot: paths.effective.activationPreviewDir,
+    progress: operations,
+  })
+  const probe = systemProbe ?? probeTargetSystem
+  const profileFolder = profileName ?? 'desktop'
+  const probeDsh = () => probe({ ...(dshExecutable ? { dshExecutable } : {}) })
   const inbound = { stage: null, profile: null, workspace: null }
   const beginInbound = (kind, key, options) => {
     const operation = operations.start(key, options)
@@ -130,7 +220,7 @@ export function createReceiverServer({
     if (Number.isFinite(bytes) && bytes > 0) state.received += bytes
     state.operation.update({
       phase: 'receive',
-      message: `正在接收源端推送（已接收 ${state.received} 字节）`,
+      message: `正在接收活动节点推送（已接收 ${state.received} 字节）`,
       completed: state.received,
       total: state.total,
       unit: 'bytes',
@@ -148,11 +238,258 @@ export function createReceiverServer({
     state.operation.fail(error)
     inbound[kind] = null
   }
-  const preflightContext = {
-    ...(dshHome ? { dshHome } : {}),
-    ...(dshExecutable ? { dshExecutable } : {}),
-    ...(systemProbe ? { systemProbe } : {}),
-    pathMappingStore: mappingStore,
+
+  async function writePeerState(peer) {
+    if (!peer) return
+    try {
+      const file = path.join(path.resolve(stateDir), PEER_STATE_FILE)
+      const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+      await writeFile(temporary, JSON.stringify({
+        schema: 'dsh-warm-standby/peer-state@1',
+        updatedAt: new Date().toISOString(),
+        relationship: peer,
+      }, null, 2), 'utf8')
+      await rename(temporary, file)
+    } catch {}
+  }
+
+  async function requireStandbyLocal() {
+    const local = await relationshipStore.ensure()
+    if (local.activeNodeId === local.nodeId) {
+      throw new ReceiverError('relationship_local_not_standby', '本机当前是活动节点，拒绝写入本机待命数据。')
+    }
+    return local
+  }
+
+  async function reconcilePayloadSender(payload) {
+    const sender = payload?.relationship
+    if (!sender || typeof sender !== 'object') {
+      throw new ReceiverError('relationship_missing', '链路请求缺少发送方关系状态。')
+    }
+    let local = await relationshipStore.ensure()
+    const plan = planRelationshipReconciliation(local, sender)
+    if (plan.adopted) {
+      local = await relationshipStore.write(plan.state)
+      await activityLog.action('relationship.adopt_promotion', '采用对端已提交的计划内提升结果', {
+        activeNodeId: local.activeNodeId,
+        epoch: local.epoch,
+      })
+    } else if (!plan.check?.ok && !plan.peerMustAdopt) {
+      const first = plan.blockers[0]
+      throw new ReceiverError(
+        first?.code ?? 'relationship_blocked',
+        first?.message ?? '两端关系状态不一致，拒绝请求。',
+      )
+    }
+    await writePeerState(relationshipSummary(sender))
+    return { local, sender }
+  }
+
+  async function requireActiveSender(payload) {
+    const { local, sender } = await reconcilePayloadSender(payload)
+    const evaluation = evaluateStandbySender({ localState: local, senderState: sender })
+    if (!evaluation.ok) {
+      const first = evaluation.blockers[0]
+      throw new ReceiverError(first?.code ?? 'relationship_blocked', first?.message ?? '发送方不是当前活动节点，拒绝写入。')
+    }
+    return { local, sender }
+  }
+
+  async function archiveStagingBaseline() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const root = path.join(path.resolve(stateDir), 'baseline-resets', `${stamp}-dsh`)
+    await moveToArchive(paths.effective.stagingDir, path.join(root, 'staging'))
+    await moveToArchive(paths.effective.stagingBatchesDir, path.join(root, 'batches'))
+    await rm(path.join(path.resolve(stateDir), 'staging-state.json'), { force: true })
+  }
+
+  async function archiveWorkspaceBaseline() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const root = path.join(path.resolve(stateDir), 'baseline-resets', `${stamp}-workspace`)
+    await moveToArchive(paths.effective.workspaceFilesStagingDir, path.join(root, 'workspace-files'))
+    await rm(path.join(path.resolve(stateDir), WORKSPACE_STATE_FILE), { force: true })
+  }
+
+  async function archiveProfileBaseline() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const root = path.join(path.resolve(stateDir), 'baseline-resets', `${stamp}-profile`)
+    await moveToArchive(paths.effective.profileStagingDir, path.join(root, 'profile'))
+    await rm(path.join(path.resolve(stateDir), PROFILE_STATE_FILE), { force: true })
+  }
+
+  async function ensureBaselineForSender(sender) {
+    const staging = await receiver.readState().catch(() => null)
+    if (staging && !sameRelationship(staging.relationship, sender)) {
+      await archiveStagingBaseline()
+    }
+    const workspaceState = await readWorkspaceFilesStagingState(stateDir).catch(() => null)
+    if (workspaceState && !sameRelationship(workspaceState.relationship, sender)) {
+      await archiveWorkspaceBaseline()
+    }
+    const profileState = await readProfileStagingState(stateDir).catch(() => null)
+    if (profileState && !sameRelationship(profileState.relationship, sender)) {
+      await archiveProfileBaseline()
+    }
+  }
+
+  async function snapshotForSender(sender) {
+    const staging = await receiver.readState().catch(() => null)
+    const workspaceState = await readWorkspaceFilesStagingState(stateDir).catch(() => null)
+    const profileState = await readProfileStagingState(stateDir).catch(() => null)
+    const usableStaging = sameRelationship(staging?.relationship, sender) ? staging : null
+    const usableWorkspace = sameRelationship(workspaceState?.relationship, sender) ? workspaceState : null
+    const usableProfile = sameRelationship(profileState?.relationship, sender) ? profileState : null
+    return { staging, workspaceState, profileState, usableStaging, usableWorkspace, usableProfile }
+  }
+
+  async function refreshFreshness(sender) {
+    const { usableStaging, usableWorkspace, usableProfile } = await snapshotForSender(sender)
+    const refresh = await readStandbyRefresh(stateDir)
+    const relationshipMatches = Boolean(refresh
+      && refresh.relationshipId === sender.relationshipId
+      && refresh.activeNodeId === sender.nodeId
+      && refresh.epoch === sender.epoch)
+    const workspaceFresh = Boolean(relationshipMatches && usableWorkspace
+      && refresh.parts?.workspaceFiles?.updatedAt === usableWorkspace.updatedAt)
+    const dshFresh = Boolean(relationshipMatches && usableStaging
+      && refresh.parts?.dshData?.updatedAt === usableStaging.updatedAt)
+    const profileFresh = !usableProfile
+      || Boolean(relationshipMatches && refresh.parts?.profile?.updatedAt === usableProfile.updatedAt)
+    return {
+      fresh: workspaceFresh && dshFresh && profileFresh,
+      relationshipMatches,
+      parts: { workspaceFiles: workspaceFresh, dshData: dshFresh, profile: profileFresh },
+      refresh,
+      usableStaging: Boolean(usableStaging),
+      usableWorkspace: Boolean(usableWorkspace),
+      usableProfile: Boolean(usableProfile),
+    }
+  }
+
+  async function recordRefreshPart(sender, part, updatedAt) {
+    let record = await readStandbyRefresh(stateDir)
+    if (!record
+      || record.schema !== STANDBY_REFRESH_SCHEMA
+      || record.relationshipId !== sender.relationshipId
+      || record.activeNodeId !== sender.nodeId
+      || record.epoch !== sender.epoch) {
+      record = newRefreshRecord(sender)
+    }
+    record.parts = { ...(record.parts ?? {}), [part]: { updatedAt: updatedAt ?? null, completedAt: new Date().toISOString() } }
+    record.updatedAt = new Date().toISOString()
+    await writeStandbyRefresh(stateDir, record)
+    return record
+  }
+
+  async function requireDshStopped() {
+    let result
+    try {
+      result = await probeDsh()
+    } catch (error) {
+      throw new ReceiverError('target_process_probe_failed', `无法确认本机 DSH 是否停止：${error.message}`)
+    }
+    if (!result || result.dshProcessCount !== 0) {
+      throw new ReceiverError(
+        'target_dsh_running',
+        result?.dshProcessCount > 0
+          ? `待命端仍有 ${result.dshProcessCount} 个 DSH 进程；必须先停止待命端 DSH 才能更新副本数据或提升。`
+          : '无法确认待命端 DSH 进程数为 0，拒绝写入或提升。',
+      )
+    }
+    return 0
+  }
+
+  async function saveMapping(payload, state) {
+    const input = payload.mapping
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || !input.mappings || typeof input.mappings !== 'object' || Array.isArray(input.mappings)) {
+      throw new ReceiverError('invalid_path_mapping_request', '路径映射请求需要 mappings 对象。')
+    }
+    const workspaces = Array.isArray(state?.manifest?.workspace?.workspaces)
+      ? state.manifest.workspace.workspaces
+      : []
+    const workspaceById = new Map(workspaces.filter(item => item && typeof item.id === 'string').map(item => [item.id, item]))
+    const existing = await mappingStore.readOrNull()
+    const existingById = new Map((existing?.entries ?? []).map(entry => [entry.workspaceId, entry]))
+    const rawExcluded = input.excludedWorkspaceIds ?? []
+    if (!Array.isArray(rawExcluded) || rawExcluded.some(id => typeof id !== 'string')) {
+      throw new ReceiverError('path_mapping_invalid', 'excludedWorkspaceIds 必须是工作区 ID 字符串数组。')
+    }
+    for (const [workspaceId, rawTargetPath] of Object.entries(input.mappings)) {
+      if (!workspaceById.has(workspaceId)) throw new ReceiverError('path_mapping_unknown_workspace', '路径映射包含当前暂存快照中不存在的工作区。')
+      if (typeof rawTargetPath !== 'string') throw new ReceiverError('path_mapping_invalid', '路径映射的目标路径必须是字符串。')
+    }
+    for (const workspaceId of rawExcluded) {
+      if (!workspaceById.has(workspaceId)) throw new ReceiverError('path_mapping_unknown_workspace', '排除列表包含当前暂存快照中不存在的工作区。')
+    }
+    const excludedIds = new Set(rawExcluded)
+    const entries = []
+    for (const workspace of workspaces) {
+      if (!workspace || typeof workspace.id !== 'string') continue
+      const hasSubmitted = Object.prototype.hasOwnProperty.call(input.mappings, workspace.id)
+      const previous = existingById.get(workspace.id)
+      entries.push({
+        workspaceId: workspace.id,
+        title: typeof workspace.title === 'string' ? workspace.title : '',
+        sourcePath: typeof workspace.path === 'string' ? workspace.path : '',
+        targetPath: hasSubmitted ? input.mappings[workspace.id].trim() : (previous?.targetPath ?? ''),
+        excluded: excludedIds.has(workspace.id),
+      })
+    }
+    for (const [workspaceId, entry] of existingById) {
+      if (!workspaceById.has(workspaceId)) entries.push(entry)
+    }
+    await mappingStore.write({ entries })
+    return mappingView(state)
+  }
+
+  async function statusPayload(local, sender) {
+    const state = await receiver.readState().catch(() => null)
+    const workspaceState = await readWorkspaceFilesStagingState(stateDir).catch(() => null)
+    const profileState = await readProfileStagingState(stateDir).catch(() => null)
+    const view = await mappingView(state).catch(() => null)
+    const freshness = sender ? await refreshFreshness(sender) : null
+    const guardStatus = guard?.getStatus ? guard.getStatus() : null
+    const preview = await sessionPreview.getStatus({ stagingState: state, mappingView: view }).catch(() => null)
+    return {
+      ok: true,
+      protocol: LINK_PROTOCOL_VERSION,
+      app: { name: APP_INFO.name, version: APP_INFO.version },
+      receivedAt: new Date().toISOString(),
+      relationship: relationshipSummary(local),
+      localIsActive: local.activeNodeId === local.nodeId,
+      staging: receiver.summary(state),
+      workspaceFiles: workspaceState
+        ? {
+            exists: true,
+            updatedAt: workspaceState.updatedAt,
+            relationship: workspaceState.relationship ?? null,
+            summary: workspaceState.summary ?? null,
+          }
+        : { exists: false, updatedAt: null, relationship: null, summary: null },
+      profile: profileState
+        ? {
+            exists: true,
+            updatedAt: profileState.updatedAt,
+            relationship: profileState.relationship ?? null,
+            profile: profileState.profile ?? null,
+            bundleId: profileState.bundleId ?? null,
+          }
+        : { exists: false, updatedAt: null, relationship: null, profile: null, bundleId: null },
+      mapping: view
+        ? {
+            configExists: view.configExists,
+            updatedAt: view.updatedAt,
+            summary: view.summary,
+            workspaces: view.workspaces,
+          }
+        : null,
+      paths: describeStandbyPaths(paths),
+      refresh: freshness,
+      preview,
+      guard: guardStatus,
+      sourceDshHome: state?.source?.dshHome ?? null,
+    }
   }
 
   return http.createServer(async (request, response) => {
@@ -183,7 +520,7 @@ export function createReceiverServer({
 
       let opened
       try {
-        opened = openLinkPayload({ key: keys.sourceToTarget, purpose, envelope })
+        opened = openLinkPayload({ key: openKey, purpose, envelope })
       } catch (error) {
         if (error instanceof LinkError) {
           sendJson(response, 400, { error: 'invalid_link_request' })
@@ -199,536 +536,225 @@ export function createReceiverServer({
           if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
             throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
           }
-          let targetRole = null
-          let roleError = null
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            roleError = {
-              code: error.code ?? 'role_state_error',
-              message: error.message,
-            }
+          const { local, sender } = await reconcilePayloadSender(requestPayload)
+          payload = await statusPayload(local, sender)
+        } else if (purpose === 'source-status') {
+          const statusPayloadValue = parseJsonPayload(opened.plaintext)
+          if (statusPayloadValue.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
           }
-          const roleCheck = targetRole && requestPayload.sourceRole
-            ? evaluateRolePair(requestPayload.sourceRole, targetRole)
-            : null
-          const stagingState = await receiver.readState()
-          const sourceMirror = await mirrorSourceRole(stateDir, requestPayload.sourceRole).catch(() => null)
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          const flowIndex = computeFlowStageIndex({
-            sourceRole: sourceMirror,
-            targetRole,
-            stagingExists: Boolean(stagingState),
-            ...artifacts,
+          const { local } = await reconcilePayloadSender(statusPayloadValue)
+          await writePeerState({
+            ...relationshipSummary(statusPayloadValue.relationship),
+            heartbeat: {
+              generatedAt: statusPayloadValue.generatedAt ?? null,
+              activity: statusPayloadValue.activity ?? null,
+              sync: statusPayloadValue.sync ?? null,
+            },
           })
           payload = {
             ok: true,
             protocol: LINK_PROTOCOL_VERSION,
-            role: 'standby-target',
-            app: { name: APP_INFO.name, version: APP_INFO.version },
-            receivedAt: new Date().toISOString(),
-            staging: receiver.summary(stagingState),
-            flow: {
-              index: flowIndex,
-              gates: computeFlowActionLocks({
-                sourceRole: sourceMirror,
-                targetRole,
-                applyRuns: artifacts.applyRuns,
-              }),
-            },
-            roleState: roleStateSummary(targetRole),
-            roleError,
-            roleCheck,
-          }
-        } else if (purpose === 'source-status') {
-          const statusPayload = parseJsonPayload(opened.plaintext)
-          if (statusPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          let guardStatus = null
-          if (startupGuard && typeof startupGuard.noteSourceStatus === 'function') {
-            await startupGuard.noteSourceStatus(statusPayload)
-            guardStatus = typeof startupGuard.getStatus === 'function' ? startupGuard.getStatus() : null
-          }
-          await mirrorSourceRole(stateDir, statusPayload.sourceRole).catch(() => null)
-          let targetRole = null
-          try {
-            targetRole = await roleStore.ensure()
-          } catch {}
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          payload = {
-            ok: true,
-            protocol: LINK_PROTOCOL_VERSION,
-            receivedAt: new Date().toISOString(),
-            startupGuard: guardStatus,
-            autoSyncEnabled: (await readAutoSyncConfig(stateDir)).enabled,
-            flowGates: computeFlowActionLocks({
-              sourceRole: statusPayload.sourceRole ?? null,
-              targetRole,
-              applyRuns: artifacts.applyRuns,
-            }),
+            relationship: relationshipSummary(local),
           }
         } else if (purpose === 'staging-state') {
           const requestPayload = parseJsonPayload(opened.plaintext)
-          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          const { local, sender } = await reconcilePayloadSender(requestPayload)
+          const evaluation = evaluateStandbySender({ localState: local, senderState: sender })
+          if (!evaluation.ok) {
+            const first = evaluation.blockers[0]
+            throw new ReceiverError(first?.code ?? 'relationship_blocked', first?.message ?? '发送方不是当前活动节点。')
           }
+          await ensureBaselineForSender(sender)
           const state = await receiver.readState()
+          const usable = state && sameRelationship(state.relationship, sender) ? state : null
           payload = {
             ok: true,
             protocol: LINK_PROTOCOL_VERSION,
-            target: receiver.summary(state),
-            state: state
+            target: receiver.summary(usable),
+            state: usable
               ? {
                   exists: true,
-                  updatedAt: state.updatedAt,
-                  source: state.source,
-                  manifest: state.manifest,
+                  updatedAt: usable.updatedAt,
+                  source: usable.source,
+                  manifest: usable.manifest,
+                  relationship: usable.relationship ?? null,
                 }
               : { exists: false },
           }
-        } else if (purpose === 'stage-begin') {
+        } else if (purpose === 'stage-begin' || purpose === 'profile-begin' || purpose === 'workspace-files-begin') {
           const beginPayload = parseJsonPayload(opened.plaintext)
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
+          if (beginPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          const { sender } = await requireActiveSender(beginPayload)
+          await ensureBaselineForSender(sender)
+          if (purpose === 'stage-begin') {
+            payload = await receiver.beginBatch(beginPayload)
+            beginInbound('stage', 'stage-receive', {
+              label: '接收活动节点 DSH 快照',
+              message: `准备接收 ${Array.isArray(payload.uploads) ? payload.uploads.length : 0} 个上传任务`,
+              total: Number.isFinite(payload.totalUploadBytes) ? payload.totalUploadBytes : null,
+              unit: 'bytes',
+            })
+          } else if (purpose === 'profile-begin') {
+            payload = await profileStore.begin({
+              syncId: beginPayload.syncId,
+              inventory: beginPayload.inventory,
+              relationship: beginPayload.relationship ?? null,
+            })
+            beginInbound('profile', 'profile-receive', {
+              label: '接收活动节点 Profile 快照',
+              message: `准备接收 ${beginPayload.inventory?.summary?.fileCount ?? '若干'} 个文件`,
+              total: Number.isFinite(beginPayload.inventory?.summary?.totalBytes) ? beginPayload.inventory.summary.totalBytes : null,
+              unit: 'bytes',
+            })
+          } else {
+            payload = await workspaceFilesStore.begin({
+              syncId: beginPayload.syncId,
+              manifest: beginPayload.manifest,
+              relationship: beginPayload.relationship ?? null,
+            })
+            beginInbound('workspace', 'workspace-receive', {
+              label: '接收活动节点工作区快照',
+              message: `准备接收 ${Array.isArray(payload.neededDigests) ? payload.neededDigests.length : 0} 个文件对象`,
+              total: Number.isFinite(payload.neededBytes) ? payload.neededBytes : null,
+              unit: 'bytes',
+            })
           }
-          const guard = evaluateStagingGuard({
-            sourceRole: beginPayload.sourceRole,
-            targetRole,
-          })
-          if (!guard.ok) {
-            const first = guard.blockers[0]
-            throw new ReceiverError(
-              first?.code ?? 'role_state_blocked',
-              first?.message ?? '两端角色状态不允许写入目标暂存。',
-            )
+        } else if (purpose === 'stage-chunk' || purpose === 'profile-chunk' || purpose === 'workspace-object-chunk') {
+          await requireStandbyLocal()
+          if (purpose === 'stage-chunk') {
+            payload = await receiver.writeChunkPacket(opened.plaintext)
+            updateInbound('stage', payload?.received ?? 0)
+          } else if (purpose === 'profile-chunk') {
+            payload = await profileStore.writeChunkPacket(opened.plaintext)
+            updateInbound('profile', payload?.received ?? 0)
+          } else {
+            payload = await workspaceFilesStore.writeChunkPacket(opened.plaintext)
+            updateInbound('workspace', payload?.received ?? 0)
           }
-          if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
-            throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动推送。')
-          }
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          const previewLock = computeFlowActionLocks({
-            sourceRole: beginPayload.sourceRole ?? null,
-            targetRole,
-            applyRuns: artifacts.applyRuns,
-          }).actions.stagingSync
-          if (previewLock.locked) throw new ReceiverError(previewLock.code, previewLock.message)
-          payload = await receiver.beginBatch(beginPayload)
-          beginInbound('stage', 'stage-receive', {
-            label: '接收源端暂存推送',
-            message: `准备接收 ${Array.isArray(payload.uploads) ? payload.uploads.length : 0} 个上传任务`,
-            total: Number.isFinite(payload.totalUploadBytes) ? payload.totalUploadBytes : null,
-            unit: 'bytes',
-          })
-          await activityLog.action('staging.batch_begin', '接收源端暂存批次', {
-            batchId: beginPayload.batchId,
-            uploadCount: Array.isArray(payload.uploads) ? payload.uploads.length : 0,
-          })
-        } else if (purpose === 'stage-chunk') {
-          payload = await receiver.writeChunkPacket(opened.plaintext)
-          updateInbound('stage', payload?.received ?? 0)
-        } else if (purpose === 'stage-finish') {
+        } else if (purpose === 'stage-finish' || purpose === 'profile-finish' || purpose === 'workspace-files-finish') {
           const finishPayload = parseJsonPayload(opened.plaintext)
-          payload = await receiver.finishBatch(finishPayload)
-          completeInbound('stage', {
-            message: '目标暂存已接收并提交',
-            result: {
-              targetUpdatedAt: payload?.target?.updatedAt ?? null,
-              sessions: payload?.target?.sessions?.count ?? null,
-            },
-          })
-          await activityLog.action('staging.batch_finish', '提交源端暂存批次', {
-            batchId: finishPayload.batchId ?? null,
-            targetUpdatedAt: payload?.target?.updatedAt ?? null,
-            targetSessions: payload?.target?.sessions?.count ?? null,
-          })
-        } else if (purpose === 'profile-begin') {
-          const beginPayload = parseJsonPayload(opened.plaintext)
-          if (beginPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          await requireStandbyLocal()
+          if (purpose === 'stage-finish') {
+            payload = await receiver.finishBatch(finishPayload)
+            completeInbound('stage', {
+              message: 'DSH 快照已接收并提交',
+              result: { targetUpdatedAt: payload?.target?.updatedAt ?? null, sessions: payload?.target?.sessions?.count ?? null },
+            })
+          } else if (purpose === 'profile-finish') {
+            payload = await profileStore.finish({ syncId: finishPayload.syncId })
+            completeInbound('profile', {
+              message: 'Profile 快照已接收并提交',
+              result: { files: payload?.staged?.profile?.fileCount ?? null, bundles: payload?.staged?.profile?.bundles?.length ?? null },
+            })
+          } else {
+            payload = await workspaceFilesStore.finish({ syncId: finishPayload.syncId })
+            completeInbound('workspace', {
+              message: '工作区快照已接收并提交',
+              result: { files: payload?.staged?.summary?.fileCount ?? null, bytes: payload?.staged?.summary?.totalBytes ?? null },
+            })
           }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          const guard = evaluateStagingGuard({
-            sourceRole: beginPayload.sourceRole,
-            targetRole,
-          })
-          if (!guard.ok) {
-            const first = guard.blockers[0]
-            throw new ReceiverError(
-              first?.code ?? 'role_state_blocked',
-              first?.message ?? '两端角色状态不允许写入目标 Profile 暂存。',
-            )
-          }
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          const profileLock = computeFlowActionLocks({
-            sourceRole: beginPayload.sourceRole ?? null,
-            targetRole,
-            applyRuns: artifacts.applyRuns,
-          }).actions.profileSync
-          if (profileLock.locked) throw new ReceiverError(profileLock.code, profileLock.message)
-          payload = await profileStore.begin({
-            syncId: beginPayload.syncId,
-            inventory: beginPayload.inventory,
-            sourceRole: beginPayload.sourceRole ?? null,
-          })
-          beginInbound('profile', 'profile-receive', {
-            label: '接收源端 Profile 插件推送',
-            message: `准备接收 ${beginPayload.inventory?.summary?.fileCount ?? '若干'} 个文件`,
-            total: Number.isFinite(beginPayload.inventory?.summary?.totalBytes) ? beginPayload.inventory.summary.totalBytes : null,
-            unit: 'bytes',
-          })
-          await activityLog.action('profile.begin', '接收 Profile 暂存会话', {
-            files: beginPayload.inventory?.summary?.fileCount ?? null,
-            totalBytes: beginPayload.inventory?.summary?.totalBytes ?? null,
-            bundleCount: beginPayload.inventory?.summary?.bundleCount ?? null,
-            excludedBundles: beginPayload.inventory?.excludedBundles ?? [],
-          })
-        } else if (purpose === 'profile-chunk') {
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入 Profile 暂存。')
-          }
-          payload = await profileStore.writeChunkPacket(opened.plaintext)
-          updateInbound('profile', payload?.received ?? 0)
-        } else if (purpose === 'profile-finish') {
-          const finishPayload = parseJsonPayload(opened.plaintext)
-          if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交 Profile 暂存。')
-          }
-          payload = await profileStore.finish({ syncId: finishPayload.syncId })
-          completeInbound('profile', {
-            message: 'Profile 插件已接收并提交暂存',
-            result: {
-              files: payload?.staged?.profile?.fileCount ?? null,
-              bytes: payload?.staged?.profile?.totalBytes ?? null,
-              bundles: payload?.staged?.profile?.bundles?.length ?? null,
-            },
-          })
-          await activityLog.action('profile.finish', '提交 Profile 暂存', {
-            bundleCount: payload?.staged?.profile?.bundles?.length ?? null,
-            fileCount: payload?.staged?.profile?.fileCount ?? null,
-            totalBytes: payload?.staged?.profile?.totalBytes ?? null,
-          })
-        } else if (purpose === 'workspace-files-begin') {
-          const beginPayload = parseJsonPayload(opened.plaintext)
-          if (beginPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          const guard = evaluateStagingGuard({
-            sourceRole: beginPayload.sourceRole,
-            targetRole,
-          })
-          if (!guard.ok) {
-            const first = guard.blockers[0]
-            throw new ReceiverError(
-              first?.code ?? 'role_state_blocked',
-              first?.message ?? '两端角色状态不允许写入目标工作区文件暂存。',
-            )
-          }
-          if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
-            throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动工作区文件推送。')
-          }
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          const workspaceLock = computeFlowActionLocks({
-            sourceRole: beginPayload.sourceRole ?? null,
-            targetRole,
-            applyRuns: artifacts.applyRuns,
-          }).actions.workspaceSync
-          if (workspaceLock.locked) throw new ReceiverError(workspaceLock.code, workspaceLock.message)
-          payload = await workspaceFilesStore.begin({
-            syncId: beginPayload.syncId,
-            manifest: beginPayload.manifest,
-            sourceRole: beginPayload.sourceRole ?? null,
-          })
-          beginInbound('workspace', 'workspace-receive', {
-            label: '接收源端业务工作区文件推送',
-            message: `准备接收 ${Array.isArray(payload.neededDigests) ? payload.neededDigests.length : 0} 个文件对象`,
-            total: Number.isFinite(payload.neededBytes) ? payload.neededBytes : null,
-            unit: 'bytes',
-          })
-          await activityLog.action('workspace_files.begin', '接收工作区文件同步会话', {
-            fileCount: payload.fileCount ?? null,
-            totalBytes: payload.totalBytes ?? null,
-            neededObjects: Array.isArray(payload.neededDigests) ? payload.neededDigests.length : null,
-            neededBytes: payload.neededBytes ?? null,
-          })
-        } else if (purpose === 'workspace-object-chunk') {
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝写入工作区文件暂存。')
-          }
-          payload = await workspaceFilesStore.writeChunkPacket(opened.plaintext)
-          updateInbound('workspace', payload?.received ?? 0)
-        } else if (purpose === 'workspace-files-finish') {
-          const finishPayload = parseJsonPayload(opened.plaintext)
-          if (finishPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝提交工作区文件暂存。')
-          }
-          payload = await workspaceFilesStore.finish({ syncId: finishPayload.syncId })
-          completeInbound('workspace', {
-            message: '业务工作区文件已接收并提交目标暂存',
-            result: {
-              fileCount: payload?.staged?.summary?.fileCount ?? null,
-              totalBytes: payload?.staged?.summary?.totalBytes ?? null,
-              uniqueObjects: payload?.staged?.summary?.uniqueObjects ?? null,
-            },
-          })
-          await activityLog.action('workspace_files.finish', '提交工作区文件暂存', {
-            workspaceCount: payload?.staged?.summary?.workspaceCount ?? null,
-            fileCount: payload?.staged?.summary?.fileCount ?? null,
-            totalBytes: payload?.staged?.summary?.totalBytes ?? null,
-            uniqueObjects: payload?.staged?.summary?.uniqueObjects ?? null,
-          })
-        } else if (purpose === 'activation-preflight') {
+        } else if (purpose === 'standby-status') {
           const requestPayload = parseJsonPayload(opened.plaintext)
-          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          const preflight = await collectTargetPreflight({
-            receiver,
-            roleStore,
-            sourceRole: requestPayload.sourceRole ?? null,
-            sourceProfile: requestPayload.sourceProfile ?? null,
-            sourceWorkspaceFiles: requestPayload.sourceWorkspaceFiles ?? null,
-            ...preflightContext,
-          })
-          payload = { ok: true, preflight }
-        } else if (purpose === 'activation-claim') {
-          const claimPayload = parseJsonPayload(opened.plaintext)
-          if (claimPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          const probe = systemProbe ?? probeTargetSystem
-          const claimed = await claimTargetOwnership({
-            stateDir,
-            roleStore,
-            activationId: claimPayload.activationId,
-            generation: claimPayload.generation,
-            probe: () => probe({ dshExecutable }),
-          })
-          await activityLog.action('activation.claim', '目标端接管所有权（active）', {
-            activationId: claimed.activationId,
-            generation: claimed.generation,
-            owner: claimed.owner,
-            state: claimed.state,
-          })
-          payload = { ok: true, roleState: roleStateSummary(claimed) }
-        } else if (purpose === 'activation-failback') {
-          const failbackPayload = parseJsonPayload(opened.plaintext)
-          if (failbackPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          if (failbackPayload.confirm !== true) {
-            throw new ReceiverError('role_failback_confirmation_required', '回切必须由源端显式确认。')
-          }
-          const probe = systemProbe ?? probeTargetSystem
-          const demoted = await demoteTargetOwnership({
-            stateDir,
-            roleStore,
-            sourceRole: failbackPayload.sourceRole,
-            activationId: failbackPayload.activationId,
-            generation: failbackPayload.generation,
-            probe: () => probe({ dshExecutable }),
-          })
-          await activityLog.action('activation.failback', '目标端回切为待命（standby/owner=source）', {
-            activationId: failbackPayload.activationId,
-            generation: demoted.roleState.generation,
-            archiveName: demoted.archiveName,
-            archivedFiles: demoted.archivedFiles,
-          })
-          payload = {
-            ok: true,
-            roleState: demoted.roleState,
-            archiveName: demoted.archiveName,
-            archivedFiles: demoted.archivedFiles,
-          }
-        } else if (purpose === 'activation-fence-cancel') {
-          const cancelPayload = parseJsonPayload(opened.plaintext)
-          if (cancelPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          const sourceRole = cancelPayload.sourceRole
-          if (!sourceRole || sourceRole.state !== 'fenced' || sourceRole.owner !== 'source' || !sourceRole.activationId) {
-            throw new ReceiverError(
-              'activation_fence_cancel_source_not_fenced',
-              '源端当前不在可取消的写栅栏状态。',
-            )
-          }
-          if (!Number.isInteger(cancelPayload.generation)
-            || cancelPayload.generation !== sourceRole.generation
-            || cancelPayload.generation !== targetRole.generation) {
-            throw new ReceiverError(
-              'activation_fence_cancel_generation_mismatch',
-              '两端代次不一致，不能取消源端写栅栏。',
-            )
-          }
-          if (cancelPayload.activationId !== sourceRole.activationId) {
-            throw new ReceiverError(
-              'activation_fence_cancel_activation_mismatch',
-              '取消写栅栏的激活标识与源端角色不一致。',
-            )
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError(
-              'activation_fence_cancel_target_not_standby',
-              `目标端当前角色（${targetRole.state}，所有者 ${targetRole.owner}）不是待命角色，不能取消源端写栅栏。`,
-            )
-          }
-          const roleCheck = evaluateRolePair(sourceRole, targetRole)
-          if (!roleCheck.ok) {
-            const first = roleCheck.blockers?.[0]
-            throw new ReceiverError(
-              first?.code ?? 'activation_fence_cancel_role_check_failed',
-              first?.message ?? '两端角色校验未通过，不能取消源端写栅栏。',
-            )
-          }
-          const artifacts = await readTargetFlowArtifacts(stateDir)
-          if (artifacts.applyRuns?.workspaceFiles || artifacts.applyRuns?.activation) {
-            throw new ReceiverError(
-              'activation_fence_cancel_target_applied',
-              '目标端已有工作区文件或目标 DSH 数据写入记录，不能取消源端写栅栏；请继续完成所有权翻转，或走正式回切/恢复流程。',
-            )
-          }
-          let probeResult
-          try {
-            probeResult = await (systemProbe ?? probeTargetSystem)({ dshExecutable })
-          } catch (error) {
-            throw new ReceiverError(
-              'activation_fence_cancel_probe_failed',
-              `无法确认目标端 DSH 是否停止：${error.message}`,
-            )
-          }
-          if (!probeResult || probeResult.dshProcessCount !== 0) {
-            throw new ReceiverError(
-              'activation_fence_cancel_target_dsh_running',
-              probeResult?.dshProcessCount > 0
-                ? `目标端仍有 ${probeResult.dshProcessCount} 个 DSH 进程；必须先停止目标 DSH 才能取消源端写栅栏。`
-                : '无法确认目标端 DSH 进程数，拒绝取消源端写栅栏。',
-            )
-          }
-          payload = {
-            ok: true,
-            protocol: LINK_PROTOCOL_VERSION,
-            roleState: roleStateSummary(targetRole),
-            targetDshProcessCount: probeResult.dshProcessCount,
-            applyRuns: artifacts.applyRuns ?? { workspaceFiles: false, activation: false },
-          }
-        } else if (purpose === 'activation-workspace-apply' || purpose === 'activation-dsh-apply') {
-          const applyPayload = parseJsonPayload(opened.plaintext)
-          if (applyPayload.protocol !== LINK_PROTOCOL_VERSION) {
-            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
-          }
-          if (applyPayload.confirm !== true) {
-            throw new ReceiverError('activation_apply_confirmation_required', '激活写入必须由源端显式确认。')
-          }
-          const activationId = typeof applyPayload.activationId === 'string' ? applyPayload.activationId.trim() : ''
-          if (!activationId) {
-            throw new ReceiverError('activation_apply_activation_missing', '激活写入缺少激活标识。')
-          }
-          let targetRole
-          try {
-            targetRole = await roleStore.ensure()
-          } catch (error) {
-            throw new ReceiverError(error.code ?? 'role_state_error', `目标端角色状态不可用：${error.message}`)
-          }
-          const sourceRole = applyPayload.sourceRole
-          if (!sourceRole || sourceRole.state !== 'fenced' || sourceRole.owner !== 'source'
-            || sourceRole.activationId !== activationId) {
-            throw new ReceiverError(
-              'activation_source_not_fenced',
-              '源端尚未为本次激活进入写栅栏，目标端拒绝执行激活写入。',
-            )
-          }
-          if (!Number.isInteger(applyPayload.generation)
-            || sourceRole.generation !== applyPayload.generation
-            || targetRole.generation !== applyPayload.generation) {
-            throw new ReceiverError('activation_generation_mismatch', '源端与目标端所有权代次不一致，拒绝激活写入。')
-          }
-          if (targetRole.state !== 'standby' || targetRole.owner !== 'source') {
-            throw new ReceiverError('role_state_blocked', '目标端当前不是待命角色，拒绝激活写入。')
-          }
-          const pair = evaluateRolePair(sourceRole, roleStateSummary(targetRole))
-          if (!pair.ok) {
-            const first = pair.blockers[0]
-            throw new ReceiverError(first?.code ?? 'role_state_blocked', first?.message ?? '双端角色状态不允许激活写入。')
-          }
-          await mirrorSourceRole(stateDir, sourceRole).catch(() => {})
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          const { local, sender } = await reconcilePayloadSender(requestPayload)
+          payload = await statusPayload(local, sender)
+        } else if (purpose === 'standby-mapping') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          const { sender } = await requireActiveSender(requestPayload)
+          await ensureBaselineForSender(sender)
           const state = await receiver.readState()
+          let view = await mappingView(state)
+          if (requestPayload.mapping !== undefined && requestPayload.mapping !== null) {
+            try {
+              view = await saveMapping(requestPayload, state)
+            } catch (error) {
+              if (error instanceof PathMappingError) throw new ReceiverError(error.code, error.message)
+              throw error
+            }
+            await activityLog.action('path_mapping.save', '保存待命端路径映射', {
+              workspaceCount: view.workspaces.length,
+              mappedCount: view.summary?.mappedCount ?? 0,
+              excludedCount: view.summary?.excludedCount ?? 0,
+            })
+          }
+          payload = { ok: true, protocol: LINK_PROTOCOL_VERSION, mapping: view }
+        } else if (purpose === 'standby-preview') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          await requireActiveSender(requestPayload)
+          const state = await receiver.readState()
+          if (!state) throw new ReceiverError('staging_missing', '待命端还没有可预览的已提交快照。')
           const view = await mappingView(state)
-          const probe = systemProbe ?? probeTargetSystem
-          const applyOperation = operations.start(
-            purpose === 'activation-workspace-apply' ? 'activation-workspace-apply' : 'activation-dsh-apply',
-            purpose === 'activation-workspace-apply'
-              ? { label: '目标端写入工作区文件（源端发起）', message: '写入目标映射目录中的工作区文件', unit: 'files', total: null }
-              : { label: '目标端写入目标 DSH 数据（源端发起）', message: '写入会话、附件与 workspace.json', unit: 'steps', total: null },
-          )
-          if (purpose === 'activation-workspace-apply') {
+          const result = await sessionPreview.start({ stagingState: state, mappingView: view })
+          if (result.busy) {
+            throw new ReceiverError('session_preview_busy', '已有会话改写预览任务正在运行，请等待其完成。')
+          }
+          payload = { ok: true, protocol: LINK_PROTOCOL_VERSION, job: result.job ?? null }
+        } else if (purpose === 'standby-backup') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (requestPayload.confirm !== true) throw new ReceiverError('backup_confirmation_required', '创建待命端备份需要显式确认。')
+          await requireActiveSender(requestPayload)
+          if (!dshHome) throw new ReceiverError('target_dsh_home_unconfigured', '待命端未配置 DSH 数据目录。')
+          const record = await createActivationBackup({
+            stateDir,
+            dshHome,
+            profileName: profileFolder,
+            backupsRoot: paths.effective.activationBackupsDir,
+            probe: probeDsh,
+          })
+          payload = { ok: true, protocol: LINK_PROTOCOL_VERSION, backup: record }
+        } else if (purpose === 'standby-refresh-workspace-files') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (requestPayload.confirm !== true) throw new ReceiverError('refresh_confirmation_required', '刷新待命端工作区文件需要显式确认。')
+          const { sender } = await requireActiveSender(requestPayload)
+          await requireDshStopped()
+          if (!dshHome) throw new ReceiverError('target_dsh_home_unconfigured', '待命端未配置 DSH 数据目录。')
+          await ensureBaselineForSender(sender)
+          const state = await receiver.readState()
+          if (!state) throw new ReceiverError('staging_missing', '待命端还没有已提交的 DSH 快照。')
+          const workspaceState = await readWorkspaceFilesStagingState(stateDir)
+          if (!workspaceState) throw new ReceiverError('workspace_files_missing', '待命端还没有已提交的工作区文件快照。')
+          const view = await mappingView(state)
+          const operation = operations.start('standby-refresh-workspace-files', {
+            label: '刷新待命端工作区文件',
+            message: '写入映射目录并保留覆盖前备份',
+            unit: 'files',
+            total: null,
+          })
+          try {
+            if (!await readActivationBackup(stateDir)) {
+              await createActivationBackup({
+                stateDir,
+                dshHome,
+                profileName: profileFolder,
+                backupsRoot: paths.effective.activationBackupsDir,
+                probe: probeDsh,
+              })
+            }
             const record = await applyWorkspaceFilePlan({
               stateDir,
               mappingView: view,
               objectsRoot: path.join(paths.effective.workspaceFilesStagingDir, 'objects'),
               backupsRoot: paths.effective.activationBackupsDir,
               confirm: true,
-              probe: () => probe({ dshExecutable }),
+              probe: probeDsh,
             })
-          await activityLog.action('activation.workspace_apply', '链接触发目标工作区文件写入', {
-              activationId,
+            await recordRefreshPart(sender, 'workspaceFiles', workspaceState.updatedAt)
+            await activityLog.action('standby.refresh_workspace', '刷新待命端工作区文件', {
               addedFiles: record.addedFiles,
               overwrittenFiles: record.overwrittenFiles,
-              unchangedFiles: record.unchangedFiles,
               bytesWritten: record.bytesWritten,
               backupName: record.backupName,
             })
             payload = {
               ok: true,
+              protocol: LINK_PROTOCOL_VERSION,
               result: {
                 addedFiles: record.addedFiles,
                 overwrittenFiles: record.overwrittenFiles,
@@ -737,8 +763,36 @@ export function createReceiverServer({
                 backupName: record.backupName,
               },
             }
-            applyOperation.complete({ message: '目标工作区文件已写入', result: payload.result })
-          } else {
+            operation.complete({ message: '待命端工作区文件已刷新', result: payload.result })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          }
+        } else if (purpose === 'standby-refresh-dsh-data') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (requestPayload.confirm !== true) throw new ReceiverError('refresh_confirmation_required', '刷新待命端 DSH 数据需要显式确认。')
+          const { sender } = await requireActiveSender(requestPayload)
+          await requireDshStopped()
+          await ensureBaselineForSender(sender)
+          if (!dshHome) throw new ReceiverError('target_dsh_home_unconfigured', '待命端未配置 DSH 数据目录。')
+          const state = await receiver.readState()
+          if (!state) throw new ReceiverError('staging_missing', '待命端还没有已提交的 DSH 快照。')
+          const view = await mappingView(state)
+          const operation = operations.start('standby-refresh-dsh-data', {
+            label: '刷新待命端 DSH 数据',
+            message: '备份后写入会话、附件与 workspace.json',
+            unit: 'steps',
+            total: null,
+          })
+          try {
+            await createActivationBackup({
+              stateDir,
+              dshHome,
+              profileName: profileFolder,
+              backupsRoot: paths.effective.activationBackupsDir,
+              probe: probeDsh,
+            })
             const record = await applyActivationDshData({
               stateDir,
               stagingDir: paths.effective.stagingDir,
@@ -746,10 +800,22 @@ export function createReceiverServer({
               stagingState: state,
               mappingView: view,
               confirm: true,
-              probe: () => probe({ dshExecutable }),
+              probe: probeDsh,
             })
-          await activityLog.action('activation.dsh_apply', '链接触发目标 DSH 数据写入', {
-              activationId,
+            await recordRefreshPart(sender, 'dshData', state.updatedAt)
+            const profileState = await readProfileStagingState(stateDir).catch(() => null)
+            if (profileState && sameRelationship(profileState.relationship, sender)) {
+              await installStagedProfile({
+                stateDir,
+                dshHome,
+                profileName: profileFolder,
+                profileStagingRoot: paths.effective.profileStagingDir,
+                backupRoot: paths.effective.activationBackupsDir,
+                probe: probeDsh,
+              })
+              await recordRefreshPart(sender, 'profile', profileState.updatedAt)
+            }
+            await activityLog.action('standby.refresh_dsh', '刷新待命端 DSH 数据', {
               runId: record.runId,
               sessions: record.sessions,
               sessionsSkipped: record.sessionsSkipped,
@@ -758,6 +824,7 @@ export function createReceiverServer({
             })
             payload = {
               ok: true,
+              protocol: LINK_PROTOCOL_VERSION,
               result: {
                 runId: record.runId,
                 sessions: record.sessions,
@@ -766,36 +833,106 @@ export function createReceiverServer({
                 backupName: record.backupName,
               },
             }
-            applyOperation.complete({ message: '目标 DSH 数据已写入', result: payload.result })
+            operation.complete({ message: '待命端 DSH 数据已刷新', result: payload.result })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          }
+        } else if (purpose === 'standby-backups') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          await requireActiveSender(requestPayload)
+          if (requestPayload.action === 'cleanup') {
+            if (requestPayload.confirm !== true) throw new ReceiverError('backup_cleanup_confirmation_required', '清理待命端旧备份需要显式确认。')
+            const result = await cleanupTargetBackups({
+              stateDir,
+              targets: requestPayload.targets ?? [],
+              confirm: true,
+              acknowledgeArchived: requestPayload.acknowledgeArchived === true,
+              backupsRoot: paths.effective.activationBackupsDir,
+            })
+            await activityLog.action('backup.cleanup', '清理待命端旧备份', {
+              deleted: result.deleted.map(item => ({ kind: item.kind, name: item.name, bytes: item.bytes })),
+              freedBytes: result.freedBytes,
+              freedFiles: result.freedFiles,
+            })
+            payload = { ok: true, protocol: LINK_PROTOCOL_VERSION, result }
+          } else {
+            payload = {
+              ok: true,
+              protocol: LINK_PROTOCOL_VERSION,
+              inventory: await inspectTargetBackups(stateDir, { backupsRoot: paths.effective.activationBackupsDir }),
+            }
+          }
+        } else if (purpose === 'promotion-commit') {
+          const requestPayload = parseJsonPayload(opened.plaintext)
+          if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          if (requestPayload.confirm !== true) throw new ReceiverError('promotion_confirmation_required', '提升待命节点需要显式确认。')
+          const { local, sender } = await reconcilePayloadSender(requestPayload)
+          if (local.activeNodeId === local.nodeId) {
+            throw new ReceiverError('promotion_receiver_not_standby', '本机已经是活动节点，无需提升。')
+          }
+          if (sender.activeNodeId !== sender.nodeId) {
+            throw new ReceiverError('promotion_sender_not_active', '发起提升的节点当前不是活动节点。')
+          }
+          const pairCheck = evaluateRelationshipPair(local, sender)
+          if (!pairCheck.ok) {
+            const first = pairCheck.blockers[0]
+            throw new ReceiverError(first?.code ?? 'promotion_relationship_blocked', first?.message ?? '两端关系状态不一致，拒绝提升。')
+          }
+          const freshness = await refreshFreshness(sender)
+          const dshProcessCount = await requireDshStopped()
+          let accepted
+          try {
+            accepted = acceptPromotion({
+              receiverState: local,
+              senderState: sender,
+              promotion: requestPayload.promotion ?? null,
+              dshProcessCount,
+              standbyFresh: freshness.fresh,
+            })
+          } catch (error) {
+            throw new ReceiverError(error.code ?? 'promotion_rejected', error.message)
+          }
+          const written = await relationshipStore.write(accepted)
+          await activityLog.action('relationship.promote', `待命节点提升为 active（epoch ${written.epoch}）`, {
+            previousActiveNodeId: sender.nodeId,
+            activeNodeId: written.activeNodeId,
+            epoch: written.epoch,
+            refresh: freshness.parts,
+          })
+          payload = {
+            ok: true,
+            protocol: LINK_PROTOCOL_VERSION,
+            relationship: relationshipSummary(written),
+            guard: guard?.checkNow ? await guard.checkNow().catch(() => null) : null,
           }
         } else {
           throw new ReceiverError('unsupported_endpoint', '不支持的链路端点。')
         }
       } catch (error) {
-        if (purpose === 'activation-workspace-apply' || purpose === 'activation-dsh-apply') {
-          operations.failKey(purpose === 'activation-workspace-apply' ? 'activation-workspace-apply' : 'activation-dsh-apply', error)
-        }
         if (purpose === 'stage-begin' || purpose === 'stage-chunk' || purpose === 'stage-finish') failInbound('stage', error)
         if (purpose === 'profile-begin' || purpose === 'profile-chunk' || purpose === 'profile-finish') failInbound('profile', error)
         if (purpose === 'workspace-files-begin' || purpose === 'workspace-object-chunk' || purpose === 'workspace-files-finish') failInbound('workspace', error)
         if (error instanceof ReceiverError || error instanceof ProfileSyncError
-          || error instanceof WorkspaceFilesSyncError || error instanceof RoleFlipError
-          || error instanceof WorkspaceFilesApplyError || error instanceof ActivationApplyError
-          || error instanceof RoleFailbackError) {
-          await activityLog.action('link_request_failed', '目标端处理链路请求失败', {
+          || error instanceof WorkspaceFilesSyncError || error instanceof WorkspaceFilesApplyError
+          || error instanceof ActivationApplyError || error instanceof ActivationBackupError
+          || error instanceof PathMappingError || error instanceof BackupCleanupError
+          || error instanceof ProfileInstallError || error instanceof RelationshipError) {
+          await activityLog.action('link_request_failed', '待命端处理链路请求失败', {
             purpose,
             code: error.code,
             message: error.message,
-          })
+          }).catch(() => {})
           payload = { ok: false, error: { code: error.code, message: error.message } }
         } else {
           console.error('[dsh-warm-standby] receiver failed:', error?.message ?? error)
-          payload = { ok: false, error: { code: 'internal_error', message: '目标端处理失败。' } }
+          payload = { ok: false, error: { code: 'internal_error', message: '待命端处理失败。' } }
         }
       }
 
       const reply = sealLinkPayload({
-        key: keys.targetToSource,
+        key: sealKey,
         purpose,
         id: opened.id,
         plaintext: Buffer.from(JSON.stringify(payload), 'utf8'),

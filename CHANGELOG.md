@@ -1,6 +1,31 @@
 # 变更记录
 
-本项目遵循语义化版本；当前处于 0.2.x 预览阶段，行为与内部格式仍可能变化。
+本项目遵循语义化版本；当前处于 0.3.x 预览阶段，行为与内部格式仍可能变化。
+
+## 0.3.0 - 尚未发布
+
+### 重写：对称主备
+
+- 两个固定节点身份（`source`=节点 A、`target`=节点 B）；关系只记录 `activeNodeId`、`epoch` 和临时提升意图。移除 `owner/localRole/generation/active/fenced/standby/activating`、历史角色继承、阶段锁与七阶段流程。
+- 每个节点运行同一套“控制台 + 加密接收代理”。控制台跟随 active：只有 active 节点可操作，待命节点只读；提升后旧 active 自动降为待命，新 active 的控制台接管。
+- 同步方向永远是 active → standby；待命端已提交快照（带关系/节点/epoch）是唯一增量基线；关系或代次变化时旧暂存归档到 `baseline-resets/` 并重新全量。
+- 新增计划内切换：活动节点 DSH 停止 → 最终同步（记录活动签名）→ 刷新待命端工作区/DSH 数据 → 两阶段提升（待命端校验关系、意图、DSH 停止与刷新新鲜度后 `epoch+1`）→ 手动启动新 active DSH。提升失败/中断由关系状态对账恢复。
+- 新增待命端刷新：工作区文件与 DSH 数据分别刷新、写入前自动备份、Profile 暂存安装；用 `standby-refresh.json` 记录各部分的快照更新时间，提升要求全部新鲜。旧 active 的最终同步签名写入 `final-sync.json`，签名变化后提升被拒绝。
+- 待命端备份/清理经 active 面板转发；接收端只接受同关系、同 epoch、发送方 active 的请求；旧 `activation-apply-run.json`/workspace apply 记录不再锁同步。备份引用保护扩展到 `activation-rollbacks` 历史归档。
+
+### 配对与入口
+
+- `setup.json` 改为对称结构（两端均有 `nodeId/role`、`relationshipId`、`peerUrl`、`linkPort`、`listenHost`、统一控制台端口 43160）；旧 setup@1 读取时转换。每个节点同时监听链路端口（默认 43170）并能拨出。
+- 配对前必须保存本机缓存/暂存/备份目录（`paths.json` + 确认标记）；未保存时开始广播返回 `pairing_local_paths_required`。配对后根目录固定，只能由 active 面板查看和清理。
+- 配对只允许全新终端；已有关系的状态目录拒绝首次配对与 `re-pair`，`--pair-existing` 被拒绝。配对成功后两端写 `relationship.json`（同 `relationshipId`，初始 `active=source, epoch=1`）。
+- 新增统一入口 `src/node-main.js`；移除 `main.js`、`receiver-main.js`、`server.js`、`receiver-ui-server.js`、`activate.js`、`failback.js`、`role-*`、`flow-stage.js`、`activation-run.js`、`activation-confirmation.js`、`activation-preflight.js`、`target-startup-guard.js`、`source-process-control.js` 与目标端/源端旧 UI。
+- 启动检测改为 `standby-guard.js`：只检测本机 DSH 进程；待命节点运行 DSH 时告警（`standby_dsh_running`），不终止、不拦截 DSH。
+- 旧 `role-state.json`（干净的源端 active / 目标端 standby 同代次）可由 `node-main` 一次性迁移为关系状态；其他旧角色状态不自动迁移。
+
+### 测试与文档
+
+- 测试重写为关系/提升、控制台、待命端刷新与切换端到端：`relationship.test.mjs`、`console-server.test.mjs`、`staging.test.mjs`、`auto-sync-e2e.test.mjs`、`handover-e2e.test.mjs`、`onboarding.test.mjs`、`launcher.test.mjs` 等；移除旧激活/写栅栏/双 UI 用例。
+- 更新 README、架构、运维、实现、安全与贡献文档；版本号 0.3.0。已知限制：应用不能停/启或拦截 DSH；只做计划内切换；切换后首次反向同步需全量重建基线；DSH 会话视图多产物交付区域显示问题仍未解决。
 
 ## 0.2.13 - 尚未发布
 

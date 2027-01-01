@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { readFile, rm, stat, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
@@ -29,7 +29,14 @@ import {
   validatePairingInvite,
 } from './pairing-protocol.js'
 import { planPairingRoles } from './pairing-role-plan.js'
-import { assertValidRoleState, RoleStateStore } from './role-state.js'
+import { createInitialRelationship, RelationshipStore } from './relationship.js'
+import {
+  describeStandbyPaths,
+  resolveStandbyPaths,
+  saveStandbyPathsConfig,
+  StandbyPathsError,
+  standbyPathDefinitions,
+} from './standby-paths.js'
 import {
   pairingKeyFilePath,
   readSetupConfig,
@@ -283,28 +290,6 @@ async function fileExists(file) {
   }
 }
 
-async function readHistoricalRoleState(stateDir) {
-  const file = path.join(path.resolve(stateDir), 'role-state.json')
-  let text
-  try {
-    text = await readFile(file, 'utf8')
-  } catch (error) {
-    if (error.code === 'ENOENT') return null
-    throw new PairingError('pairing_history_role_state_unreadable', `无法读取现有角色状态：${error.message}`, { statusCode: 409, cause: error })
-  }
-  let parsed
-  try {
-    parsed = JSON.parse(text.replace(/^\uFEFF/, ''))
-  } catch (error) {
-    throw new PairingError('pairing_history_role_state_invalid', '现有角色状态不是有效 JSON。', { statusCode: 409, cause: error })
-  }
-  try {
-    return assertValidRoleState(parsed)
-  } catch (error) {
-    throw new PairingError('pairing_history_role_state_invalid', `现有角色状态无效：${error.message}`, { statusCode: 409, cause: error })
-  }
-}
-
 /**
  * First-run LAN pairing service.
  *
@@ -375,27 +360,20 @@ export async function createOnboardingService({
     if (existingSetup) {
       throw new PairingError('pairing_already_configured', '该状态目录已经完成配对；请直接启动应用，或在停用并备份后使用新的状态目录。', { statusCode: 409 })
     }
-    if (await fileExists(path.join(effectiveStateDir, 'role-state.json'))) {
-      throw new PairingError('pairing_existing_role_state', '该状态目录已有历史角色状态；请使用重新配对模式，或指定一个全新的状态目录。', { statusCode: 409 })
-    }
-  } else {
-    const history = await readHistoricalRoleState(effectiveStateDir)
-    if (!history) {
+    if (await fileExists(path.join(effectiveStateDir, 'relationship.json'))
+      || await fileExists(path.join(effectiveStateDir, 'role-state.json'))) {
       throw new PairingError(
-        'pairing_history_role_state_missing',
-        '没有找到历史角色状态，无法进入重新配对模式。请先启动过一次本机角色，或改用全新状态目录进行首次配对。',
+        'pairing_existing_relationship',
+        '该状态目录已有配对关系或历史状态，不能直接重新配对。请先解除配对并停止两端 DSH，或使用一个全新的状态目录。',
         { statusCode: 409 },
       )
     }
-    if (existingSetup && existingSetup.role !== history.localRole) {
-      throw new PairingError('pairing_history_role_mismatch', '现有配对配置的角色与本机历史角色状态不一致，请先核对或恢复状态。', { statusCode: 409 })
-    }
-    fixedRole = history.localRole
-    historicalRoleState = {
-      state: history.state,
-      owner: history.owner,
-      generation: history.generation,
-    }
+  } else {
+    throw new PairingError(
+      'pairing_existing_relationship',
+      '当前版本不支持直接重新配对已有关系的终端。请先解除配对并停止两端 DSH，或使用全新的状态目录建立新关系。',
+      { statusCode: 409 },
+    )
   }
   let detectedDefaults = defaults
   if (!detectedDefaults) {
@@ -496,21 +474,51 @@ export async function createOnboardingService({
     }
   }
 
-  async function writeRoleSeed(role, seed) {
-    if (!seed) return false
-    const roleFile = path.join(effectiveStateDir, 'role-state.json')
-    if (await fileExists(roleFile)) {
-      fail('pairing_role_state_exists', '配对完成前状态目录里已经出现角色状态文件；已拒绝覆盖。', 409)
+  async function writeRelationshipSeed(role, relationship) {
+    if (!relationship) return false
+    const relationshipFile = path.join(effectiveStateDir, 'relationship.json')
+    if (await fileExists(relationshipFile)) {
+      fail('pairing_relationship_exists', '配对完成前状态目录里已经出现关系状态文件；已拒绝覆盖。', 409)
     }
-    const store = new RoleStateStore({ stateDir: effectiveStateDir, localRole: role })
-    await store.write({
-      state: seed.state,
-      owner: seed.owner,
-      generation: seed.generation,
-      activationId: null,
-      updatedAt: new Date(nowMs()).toISOString(),
-    })
+    const store = new RelationshipStore({ stateDir: effectiveStateDir, nodeId: role })
+    await store.write(createInitialRelationship({
+      localNode: role,
+      activeNode: relationship.activeNodeId ?? 'source',
+      epoch: relationship.epoch ?? 1,
+      relationshipId: relationship.relationshipId,
+      now: new Date(nowMs()),
+    }))
     return true
+  }
+
+  const localPathsMarker = path.join(effectiveStateDir, 'local-paths-configured.json')
+
+  async function localPathsConfigured() {
+    return existsSync(localPathsMarker)
+  }
+
+  async function saveLocalPathsImpl(rawPaths) {
+    if (!isObject(rawPaths)) {
+      fail('pairing_local_paths_invalid', '本机目录配置需要 paths 对象。', 400)
+    }
+    const allowed = new Set(standbyPathDefinitions('node').map(item => item.key))
+    for (const key of Object.keys(rawPaths)) {
+      if (!allowed.has(key)) fail('pairing_local_paths_invalid', `未知的本机目录配置项：${key}`, 400)
+    }
+    let resolved
+    try {
+      resolved = await saveStandbyPathsConfig({ stateDir: effectiveStateDir, side: 'node', updates: rawPaths })
+    } catch (error) {
+      if (error instanceof StandbyPathsError) fail(error.code, error.message, 400)
+      throw error
+    }
+    await writeFile(localPathsMarker, JSON.stringify({
+      schema: 'dsh-warm-standby/local-paths-confirmed@1',
+      confirmedAt: new Date(nowMs()).toISOString(),
+    }, null, 2), 'utf8')
+    clearNotice()
+    setNotice('pairing_local_paths_saved', '本机缓存/暂存/备份目录已保存并固定；配对后由活动节点面板查看和清理。', 'success')
+    return { ok: true, localPaths: describeStandbyPaths(resolved), localPathsConfigured: true }
   }
 
   function normalizeSettings(raw) {
@@ -859,9 +867,16 @@ export async function createOnboardingService({
       }
     }
     const nextSettings = validateSourceSettings(rawSettings)
+    if (!(await localPathsConfigured())) {
+      fail(
+        'pairing_local_paths_required',
+        '请先完成并保存本机缓存/暂存/备份目录配置，再开始广播配对邀请。配对后这些根目录将固定，只能由活动节点查看和清理。',
+        409,
+      )
+    }
     let nextSession
-    const terminalKind = mode === 're-pair' ? 'historical' : 'new'
-    const roleState = mode === 're-pair' ? historicalRoleState : null
+    const terminalKind = 'new'
+    const roleState = null
     if (nextSettings.role === 'target') {
       const port = await ensureTargetPairServer()
       nextSession = createPairingSession({
@@ -1280,6 +1295,7 @@ export async function createOnboardingService({
           stateDir: effectiveStateDir,
           role: 'source',
           linkKey: pending.linkKey,
+          relationshipId: pending.rolePlan?.relationship?.relationshipId ?? null,
           targetInvite: pending.targetInvite,
           peer: {
             role: 'target',
@@ -1291,12 +1307,12 @@ export async function createOnboardingService({
           settings,
           now: new Date(nowMs()),
         })
-        if (mode === 'new' && pending.rolePlan?.source?.seed) {
-          seedWritten = await writeRoleSeed('source', pending.rolePlan.source.seed)
+        if (mode === 'new' && pending.rolePlan?.relationship) {
+          seedWritten = await writeRelationshipSeed('source', pending.rolePlan.relationship)
         }
       } catch (error) {
         if (seedWritten) {
-          await rm(path.join(effectiveStateDir, 'role-state.json'), { force: true }).catch(() => {})
+          await rm(path.join(effectiveStateDir, 'relationship.json'), { force: true }).catch(() => {})
         }
         await restorePairingFiles(snapshots)
         throw new PairingError('pairing_setup_write_failed', `无法保存源端配对配置：${error.message}`, {
@@ -1367,18 +1383,20 @@ export async function createOnboardingService({
         stateDir: effectiveStateDir,
         role: 'target',
         linkKey: request.linkKey,
+        relationshipId: request.rolePlan?.relationship?.relationshipId ?? null,
         targetInvite: request.targetInvite,
         peer: {
           role: 'source',
           displayName: request.sourceInvite.displayName,
           deviceId: request.sourceInvite.deviceId,
           address: request.sourceAddress,
+          linkPort: TARGET_LINK_PORT,
         },
         settings,
         now: new Date(nowMs()),
       })
-      if (mode === 'new' && request.rolePlan?.target?.seed) {
-        seedWritten = await writeRoleSeed('target', request.rolePlan.target.seed)
+      if (mode === 'new' && request.rolePlan?.relationship) {
+        seedWritten = await writeRelationshipSeed('target', request.rolePlan.relationship)
       }
       request.status = 'committed'
       request.committing = false
@@ -1390,7 +1408,7 @@ export async function createOnboardingService({
       return { ok: true, proof: buildCompleteProof(request) }
     } catch (error) {
       if (seedWritten) {
-        await rm(path.join(effectiveStateDir, 'role-state.json'), { force: true }).catch(() => {})
+        await rm(path.join(effectiveStateDir, 'relationship.json'), { force: true }).catch(() => {})
       }
       await restorePairingFiles(snapshots)
       request.status = 'accepted'
@@ -1575,10 +1593,10 @@ export async function createOnboardingService({
           }
         : initialLocal,
       terminal: {
-        kind: mode === 're-pair' ? 'historical' : 'new',
+        kind: 'new',
         mode,
         fixedRole,
-        roleState: historicalRoleState,
+        roleState: null,
         existingSetup: Boolean(existingSetup),
         existingPeer: existingSetup?.peer
           ? {
@@ -1587,14 +1605,7 @@ export async function createOnboardingService({
               address: existingSetup.peer.address ?? null,
             }
           : null,
-        warnings: mode === 're-pair'
-          ? [{
-              code: 'pairing_replaces_existing_peer',
-              message: existingSetup
-                ? `历史终端：本机角色固定为${fixedRole === 'source' ? '源端' : '目标端'}（${describeRoleStateSummary(historicalRoleState)}）。重新配对会替换现有对端和连接密钥，不会重置角色状态。${existingSetup.peer?.displayName ? `当前对端：${existingSetup.peer.displayName}。` : ''}`
-                : `历史终端：检测到已有角色状态，本机角色固定为${fixedRole === 'source' ? '源端' : '目标端'}（${describeRoleStateSummary(historicalRoleState)}）。重新配对会建立新的连接密钥和新配置；旧的手动启动方式不会自动更新，请不要继续使用它。`,
-            }]
-          : [],
+        warnings: [],
       },
       discovery: {
         active: networkActive,
@@ -1603,6 +1614,14 @@ export async function createOnboardingService({
         broadcastTtlMs,
         remainingMs: networkActive ? Math.max(0, (broadcastExpiresAt ?? at) - at) : 0,
       },
+      localPaths: (() => {
+        try {
+          return describeStandbyPaths(resolveStandbyPaths({ stateDir: effectiveStateDir, side: 'node' }))
+        } catch {
+          return null
+        }
+      })(),
+      localPathsConfigured: existsSync(localPathsMarker),
       candidates: candidateViews(at),
       pairing: sourceView,
       incomingRequests: requests,
@@ -1678,6 +1697,7 @@ export async function createOnboardingService({
           ['/api/onboarding/start', service.startDiscovery],
           ['/api/onboarding/stop', service.stopDiscovery],
           ['/api/onboarding/reset', service.resetDiscovery],
+          ['/api/onboarding/paths', body => service.saveLocalPaths(body?.paths ?? body)],
           ['/api/onboarding/request', body => service.requestPairing(body.targetSessionId)],
           ['/api/onboarding/confirm', () => service.confirmSourcePairing()],
           ['/api/onboarding/cancel', () => service.cancelSourcePairing()],
@@ -1851,6 +1871,7 @@ export async function createOnboardingService({
       launchError = typeof message === 'string' && message ? message : null
     },
     startDiscovery: settingsInput => enqueue(() => startDiscoveryImpl(settingsInput)),
+    saveLocalPaths: pathsInput => enqueue(() => saveLocalPathsImpl(pathsInput)),
     stopDiscovery: () => enqueue(() => stopDiscoveryImpl()),
     resetDiscovery: () => enqueue(() => resetDiscoveryImpl()),
     requestPairing: targetSessionId => enqueue(() => requestPairingImpl(targetSessionId)),

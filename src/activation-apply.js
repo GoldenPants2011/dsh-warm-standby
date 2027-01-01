@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { cp, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { readActivationBackup } from './activation-backup.js'
-import { probeTargetSystem } from './activation-preflight.js'
+import { probeTargetSystem } from './process-probe.js'
 import {
   buildRewriteRoots,
   buildSessionAlignmentPlan,

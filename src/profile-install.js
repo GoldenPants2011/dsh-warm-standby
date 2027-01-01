@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { cp, mkdir, readFile, rename, rm, stat, writeFile, copyFile } from 'node:fs/promises'
 import path from 'node:path'
-import { probeTargetSystem } from './activation-preflight.js'
+import { probeTargetSystem } from './process-probe.js'
 import {
   PROFILE_SYNC_EXCLUDED_PLUGINS,
   readProfileStagingState,

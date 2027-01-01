@@ -15,16 +15,13 @@ import {
 } from '../src/auto-sync.js'
 import { LinkClient } from '../src/link-client.js'
 import { createReceiverServer } from '../src/receiver-server.js'
-import { createInitialRoleState } from '../src/role-state.js'
+import { prepareRelationshipPair, senderRelationship } from './helpers/relationship-fixture.mjs'
 
 function controllerHarness({
-  role = { state: 'active', owner: 'source', generation: 1 },
-  targetEnabled = true,
+  role = senderRelationship(),
   performSyncImpl = null,
 } = {}) {
   let currentNow = 0
-  let targetEnabledValue = targetEnabled
-  let targetFlowGatesValue = null
   let roleValue = { ...role }
   let snapshot = {
     signature: 'sig1',
@@ -67,7 +64,7 @@ function controllerHarness({
     },
     sendHeartbeat: async payload => {
       heartbeats.push(payload)
-      return { startupGuard: null, autoSyncEnabled: targetEnabledValue, flowGates: targetFlowGatesValue }
+      return { ok: true }
     },
     log: async (event, message, details) => {
       logs.push({ event, message, details })
@@ -90,12 +87,6 @@ function controllerHarness({
     },
     setRole(next) {
       roleValue = { ...next }
-    },
-    setTargetEnabled(value) {
-      targetEnabledValue = value
-    },
-    setFlowGates(value) {
-      targetFlowGatesValue = value
     },
   }
 }
@@ -195,7 +186,7 @@ test('controller waits for a quiet window, syncs changed parts and syncs only th
   assert.equal(status.parts.workspaceFiles.signature, 'workspace-sig2')
 })
 
-test('controller pauses when the source is not an active writer or the target switch is off', async () => {
+test('controller pauses when the local node is standby or a handover is pending', async () => {
   const h = controllerHarness()
   h.setNow(0)
   await h.controller.tickOnce()
@@ -204,30 +195,28 @@ test('controller pauses when the source is not an active writer or the target sw
   assert.equal(status.state, 'synced')
   assert.equal(h.calls.length, 1)
 
-  h.setRole({ state: 'fenced', owner: 'source', generation: 2 })
+  h.setRole({ ...senderRelationship(), activeNodeId: 'target' })
   h.setSnapshot({ signature: 'sig2', stagingSignature: 'staging-sig2' })
   h.setNow(12000)
   status = await h.controller.tickOnce()
   assert.equal(status.state, 'paused')
-  assert.equal(status.reason, 'source_not_active')
+  assert.equal(status.reason, 'node_not_active')
   h.setNow(30000)
   status = await h.controller.tickOnce()
-  assert.equal(status.reason, 'source_not_active')
+  assert.equal(status.reason, 'node_not_active')
   assert.equal(h.calls.length, 1)
   assert.equal(status.heartbeat.lastError, null)
   assert.equal(h.heartbeats.at(-1).sync.synced, false)
 
-  h.setRole({ state: 'active', owner: 'source', generation: 3 })
-  h.setTargetEnabled(false)
+  h.setRole({ ...senderRelationship(), handover: { id: 'handover-1', phase: 'promoting' } })
   h.setNow(31000)
   status = await h.controller.tickOnce()
   assert.equal(status.state, 'paused')
-  assert.equal(status.reason, 'target_auto_sync_disabled')
-  assert.equal(status.targetAutoSyncEnabled, false)
+  assert.equal(status.reason, 'handover_in_progress')
   assert.equal(h.calls.length, 1)
   h.setNow(45000)
   status = await h.controller.tickOnce()
-  assert.equal(status.reason, 'target_auto_sync_disabled')
+  assert.equal(status.reason, 'handover_in_progress')
   assert.equal(h.calls.length, 1)
 })
 
@@ -283,21 +272,14 @@ test('controller records a failed sync and respects retry backoff', async () => 
   assert.equal(status.lastError, null)
 })
 
-test('receiver reports its auto-sync switch and accepts encrypted source-status heartbeats', async t => {
+test('receiver accepts encrypted node-status heartbeats from the active node', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-auto-link-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const stateDir = path.join(root, 'receiver-state')
   await mkdir(stateDir, { recursive: true })
   const linkKey = randomBytes(32)
-  const received = []
-  const startupGuard = {
-    noteSourceStatus: async payload => {
-      received.push(payload)
-      return payload
-    },
-    getStatus: () => ({ state: 'dsh_stopped', ready: false }),
-  }
-  const server = createReceiverServer({ stateDir, linkKey, startupGuard })
+  const pair = await prepareRelationshipPair({ noStoreStateDir: stateDir })
+  const server = createReceiverServer({ stateDir, linkKey, relationshipStore: pair.receiverRelationshipStore })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -308,63 +290,16 @@ test('receiver reports its auto-sync switch and accepts encrypted source-status 
     generatedAt: new Date().toISOString(),
     pollMs: 3000,
     quietMs: 10000,
-    sourceRole: createInitialRoleState('source'),
+    relationship: pair.sender,
     activity: { drained: false, quietForMs: 0, dshFiles: 1, workspaceFiles: 2, workspaces: 1, ok: true },
-    autoSync: { enabled: false, state: 'disabled', lastSyncAt: null, lastAttemptAt: null, lastError: null },
+    autoSync: { enabled: true, state: 'waiting', lastSyncAt: null, lastAttemptAt: null, lastError: null },
     sync: { synced: false, stagingUpdatedAt: null, workspaceFilesUpdatedAt: null, completedAt: null },
   }
-  const first = await client.reportSourceStatus(payload)
+  const first = await client.reportNodeStatus(payload)
   assert.equal(first.ok, true)
-  assert.equal(first.autoSyncEnabled, false)
-  assert.deepEqual(first.startupGuard, { state: 'dsh_stopped', ready: false })
-  assert.equal(received.length, 1)
-  assert.equal(received[0].pollMs, 3000)
-
-  await writeAutoSyncConfig(stateDir, { enabled: true })
-  const second = await client.reportSourceStatus(payload)
-  assert.equal(second.autoSyncEnabled, true)
-  assert.equal(received.length, 2)
-})
-
-test('receiver status payload exposes the target auto-sync switch and source heartbeat', async t => {
-  const { createReceiverUiServer } = await import('../src/receiver-ui-server.js')
-  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-auto-target-status-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const stateDir = path.join(root, 'state')
-  const stagingDir = path.join(root, 'staging')
-  await mkdir(stateDir, { recursive: true })
-  await mkdir(stagingDir, { recursive: true })
-  const startupGuard = {
-    getStatus: () => ({ state: 'dsh_stopped', ready: false }),
-    getHeartbeat: () => ({ autoSync: { enabled: true } }),
-  }
-  const server = createReceiverUiServer({ stateDir, stagingDir, linkPort: 43170, startupGuard })
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
-  t.after(() => new Promise(resolve => server.close(() => resolve())))
-  const baseUrl = `http://127.0.0.1:${server.address().port}`
-  let status = await (await fetch(`${baseUrl}/api/target/status`)).json()
-  assert.equal(status.autoSync.enabled, false)
-  assert.equal(status.autoSync.sourceEnabled, true)
-  assert.equal(status.startupGuard.state, 'dsh_stopped')
-
-  const set = await fetch(`${baseUrl}/api/target/auto-sync`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ enabled: true }),
-  })
-  assert.equal(set.status, 200)
-  assert.equal((await set.json()).enabled, true)
-  status = await (await fetch(`${baseUrl}/api/target/status`)).json()
-  assert.equal(status.autoSync.enabled, true)
-  const invalid = await fetch(`${baseUrl}/api/target/auto-sync`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ enabled: 'yes' }),
-  })
-  assert.equal(invalid.status, 400)
+  assert.equal(first.relationship.nodeId, 'target')
+  assert.equal(first.relationship.activeNodeId, 'source')
+  assert.equal(first.relationship.epoch, 1)
 })
 
 test('controller waits while a DSH turn is active even when no data changes', async () => {
@@ -422,34 +357,4 @@ test('controller waits while a DSH turn is active even when no data changes', as
   assert.equal(status.state, 'synced')
   assert.equal(h.heartbeats.at(-1).activity.busy, false)
   assert.equal(h.heartbeats.at(-1).activity.drained, true)
-})
-
-test('controller pauses automatic and manual sync when the target reports a stage lock', async () => {
-  const h = controllerHarness()
-  h.setFlowGates({
-    stage06Started: true,
-    actions: {
-      autoSync: {
-        locked: true,
-        code: 'stage_locked',
-        message: '目标端已有写入记录，自动同步已暂停。',
-      },
-    },
-  })
-  let status = await h.controller.tickOnce()
-  assert.equal(status.state, 'paused')
-  assert.equal(status.reason, 'target_flow_locked')
-  assert.equal(status.targetFlowGates.actions.autoSync.locked, true)
-  assert.equal(h.calls.length, 0)
-  assert.equal(h.heartbeats.at(-1).autoSync.enabled, true)
-
-  await assert.rejects(
-    () => h.controller.runNow(),
-    error => error instanceof AutoSyncError && error.code === 'stage_locked',
-  )
-  assert.equal(h.calls.length, 0)
-
-  h.setFlowGates(null)
-  status = await h.controller.tickOnce()
-  assert.equal(status.reason, 'quiet_window')
 })

@@ -11,12 +11,13 @@ import {
 
 const DEFAULT_CHUNK_BYTES = 512 * 1024
 const DEFAULT_TIMEOUT_MS = 60000
-const ACTIVATION_APPLY_TIMEOUT_MS = 5 * 60 * 1000
+const APPLY_TIMEOUT_MS = 5 * 60 * 1000
 
 export class LinkClient {
   constructor({
     baseUrl,
     key,
+    localNode = 'source',
     chunkBytes = DEFAULT_CHUNK_BYTES,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = globalThis.fetch,
@@ -24,6 +25,10 @@ export class LinkClient {
     if (!baseUrl) throw new Error('baseUrl is required')
     this.baseUrl = String(baseUrl).replace(/\/+$/, '')
     this.keys = deriveLinkKeys(key)
+    if (localNode !== 'source' && localNode !== 'target') throw new Error('localNode must be source or target')
+    this.localNode = localNode
+    this.sendKey = localNode === 'source' ? this.keys.sourceToTarget : this.keys.targetToSource
+    this.responseKey = localNode === 'source' ? this.keys.targetToSource : this.keys.sourceToTarget
     this.chunkBytes = chunkBytes
     this.timeoutMs = timeoutMs
     this.fetchImpl = fetchImpl
@@ -35,7 +40,7 @@ export class LinkClient {
       ? payload
       : Buffer.from(JSON.stringify(payload), 'utf8')
     const envelope = sealLinkPayload({
-      key: this.keys.sourceToTarget,
+      key: this.sendKey,
       purpose,
       id,
       plaintext,
@@ -71,7 +76,7 @@ export class LinkClient {
     }
     let opened
     try {
-      opened = openLinkPayload({ key: this.keys.targetToSource, purpose, envelope: parsed })
+      opened = openLinkPayload({ key: this.responseKey, purpose, envelope: parsed })
     } catch (error) {
       if (error instanceof LinkError) throw error
       throw new LinkError('link_invalid_response', '目标端加密响应校验失败。', { cause: error })
@@ -94,79 +99,92 @@ export class LinkClient {
     return decoded
   }
 
-  async ping({ sourceRole = null } = {}) {
+  async ping({ relationship = null } = {}) {
     return this.request('ping', 'ping', {
       protocol: LINK_PROTOCOL,
-      ...(sourceRole ? { sourceRole } : {}),
+      ...(relationship ? { relationship } : {}),
     })
   }
 
-  async reportSourceStatus(payload = {}) {
+  async reportNodeStatus(payload = {}) {
     return this.request('source-status', 'source-status', {
       protocol: LINK_PROTOCOL,
       ...payload,
     }, { timeoutMs: Math.min(this.timeoutMs, 10000) })
   }
 
-  async stagingState() {
-    return this.request('staging-state', 'staging-state', { protocol: LINK_PROTOCOL })
-  }
-
-  async activationPreflight({ sourceRole = null, sourceProfile = null, sourceWorkspaceFiles = null } = {}) {
-    return this.request('activation-preflight', 'activation-preflight', {
+  async stagingState({ relationship = null } = {}) {
+    return this.request('staging-state', 'staging-state', {
       protocol: LINK_PROTOCOL,
-      sourceRole,
-      sourceProfile,
-      ...(sourceWorkspaceFiles ? { sourceWorkspaceFiles } : {}),
+      ...(relationship ? { relationship } : {}),
     })
   }
 
-  async activationClaim({ activationId, generation }) {
-    return this.request('activation-claim', 'activation/claim', {
+  async standbyStatus({ relationship = null } = {}) {
+    return this.request('standby-status', 'standby/status', {
       protocol: LINK_PROTOCOL,
-      activationId,
-      generation,
+      ...(relationship ? { relationship } : {}),
     })
   }
 
-  async activationFailback({ activationId, generation, sourceRole } = {}) {
-    return this.request('activation-failback', 'activation/failback', {
+  async standbyMapping({ relationship = null, mapping = null } = {}) {
+    return this.request('standby-mapping', 'standby/mapping', {
       protocol: LINK_PROTOCOL,
-      confirm: true,
-      activationId,
-      generation,
-      sourceRole,
+      relationship,
+      ...(mapping ? { mapping } : {}),
     })
   }
 
-  async activationFenceCancel({ sourceRole, activationId, generation } = {}) {
-    return this.request('activation-fence-cancel', 'activation/cancel-fence', {
+  async standbyPreview({ relationship = null, snapshotKey = null } = {}) {
+    return this.request('standby-preview', 'standby/preview', {
       protocol: LINK_PROTOCOL,
-      confirm: true,
-      sourceRole,
-      activationId,
-      generation,
+      relationship,
+      ...(snapshotKey ? { snapshotKey } : {}),
     })
   }
 
-  async activationApplyWorkspaceFiles({ activationId, generation, sourceRole } = {}) {
-    return this.request('activation-workspace-apply', 'activation/apply-workspace-files', {
+  async standbyBackup({ relationship = null } = {}) {
+    return this.request('standby-backup', 'standby/backup', {
       protocol: LINK_PROTOCOL,
       confirm: true,
-      activationId,
-      generation,
-      sourceRole,
-    }, { timeoutMs: ACTIVATION_APPLY_TIMEOUT_MS })
+      relationship,
+    }, { timeoutMs: APPLY_TIMEOUT_MS })
   }
 
-  async activationApplyDshData({ activationId, generation, sourceRole } = {}) {
-    return this.request('activation-dsh-apply', 'activation/apply-dsh-data', {
+  async standbyRefresh({ kind, relationship = null } = {}) {
+    if (kind !== 'workspace-files' && kind !== 'dsh-data') throw new Error('unsupported standby refresh kind')
+    return this.request(
+      kind === 'workspace-files' ? 'standby-refresh-workspace-files' : 'standby-refresh-dsh-data',
+      kind === 'workspace-files' ? 'standby/refresh-workspace-files' : 'standby/refresh-dsh-data',
+      { protocol: LINK_PROTOCOL, confirm: true, relationship },
+      { timeoutMs: APPLY_TIMEOUT_MS },
+    )
+  }
+
+  async standbyBackups({
+    relationship = null,
+    action = 'inventory',
+    confirm = false,
+    targets = null,
+    acknowledgeArchived = false,
+  } = {}) {
+    return this.request('standby-backups', 'standby/backups', {
+      protocol: LINK_PROTOCOL,
+      relationship,
+      action,
+      ...(confirm ? { confirm: true } : {}),
+      ...(Array.isArray(targets) ? { targets } : {}),
+      ...(acknowledgeArchived ? { acknowledgeArchived: true } : {}),
+    })
+  }
+
+  async promotionCommit({ relationship = null, promotion = null } = {}) {
+    return this.request('promotion-commit', 'promotion/commit', {
       protocol: LINK_PROTOCOL,
       confirm: true,
-      activationId,
-      generation,
-      sourceRole,
-    }, { timeoutMs: ACTIVATION_APPLY_TIMEOUT_MS })
+      relationship,
+      promotion,
+    }, { timeoutMs: Math.min(this.timeoutMs, 30000) })
   }
 
   async beginBatch(payload) {

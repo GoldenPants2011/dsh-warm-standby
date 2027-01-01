@@ -1749,3 +1749,84 @@ textarea {
   align-items: center;
   gap: 6px;
 }
+
+/* ---- symmetric console ---- */
+.console-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.console-input,
+.console-workspace .mapping-input {
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-soft);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.console-workspace {
+  padding: 10px 0;
+  border-top: 1px dashed var(--border);
+}
+
+.console-workspace:first-child {
+  border-top: none;
+}
+
+.console-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+
+.console-check input[type="checkbox"] {
+  margin-top: 2px;
+}
+
+.console-backup-item {
+  border-top: 1px dashed var(--border);
+  padding-top: 6px;
+}
+
+.console-progress-item {
+  padding: 8px 0;
+  border-top: 1px dashed var(--border);
+}
+
+.console-progress-item:first-child {
+  border-top: none;
+}
+
+.console-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.console-log {
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.console-log-line {
+  padding: 5px 0;
+  border-top: 1px dashed var(--border);
+  word-break: break-word;
+}
+
+.console-log-line:first-child {
+  border-top: none;
+}

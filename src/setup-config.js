@@ -1,22 +1,24 @@
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { APP_INFO } from './app-info.js'
 import { PAIRING_PROTOCOL_VERSION } from './pairing-protocol.js'
+import { NODE_IDS } from './relationship.js'
 
-export const SETUP_SCHEMA = 'dsh-warm-standby/setup@1'
-export const SETUP_VERSION = 1
+export const SETUP_SCHEMA = 'dsh-warm-standby/setup@2'
+export const SETUP_VERSION = 2
 export const SETUP_FILE = 'setup.json'
 export const PAIRING_LINK_KEY_FILE = 'pairing-link-key.txt'
 export const SOURCE_UI_PORT = 43160
-export const TARGET_UI_PORT = 43171
-export const TARGET_LINK_PORT = 43170
-export const TARGET_UI_HOST = '127.0.0.1'
+export const TARGET_UI_PORT = SOURCE_UI_PORT
 export const SOURCE_UI_HOST = '127.0.0.1'
+export const TARGET_UI_HOST = SOURCE_UI_HOST
+export const TARGET_LINK_PORT = 43170
 export const DEFAULT_TARGET_LISTEN_HOST = '0.0.0.0'
+export const DEFAULT_NODE_LISTEN_HOST = DEFAULT_TARGET_LISTEN_HOST
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
-const ROLES = new Set(['source', 'target'])
 
 export class SetupConfigError extends Error {
   constructor(code, message, options = {}) {
@@ -26,7 +28,7 @@ export class SetupConfigError extends Error {
   }
 }
 
-function fail(code, message, options = {}) {
+function fail(code, message, options) {
   throw new SetupConfigError(code, message, options)
 }
 
@@ -49,18 +51,18 @@ function validatePort(value, label) {
   return value
 }
 
-function validatePeerUrl(value) {
+function validatePeerUrl(value, label = '对端') {
   if (typeof value !== 'string' || !value) {
-    fail('setup_peer_url_missing', '源端配置缺少目标端地址。')
+    fail('setup_peer_url_missing', `${label}地址缺失。`)
   }
   let parsed
   try {
     parsed = new URL(value)
   } catch {
-    fail('setup_peer_url_invalid', '目标端地址不是有效 URL。')
+    fail('setup_peer_url_invalid', `${label}地址不是有效 URL。`)
   }
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-    fail('setup_peer_url_invalid', '目标端地址必须是 HTTP(S) URL，且不能包含用户名或密码。')
+    fail('setup_peer_url_invalid', `${label}地址必须是 HTTP(S) URL，且不能包含用户名或密码。`)
   }
   return value.replace(/\/+$/, '')
 }
@@ -79,57 +81,97 @@ function validateDeviceId(value) {
   return value
 }
 
+function validateNodeId(value) {
+  if (!NODE_IDS.includes(value)) fail('setup_config_invalid', '本机节点身份无效。')
+  return value
+}
+
 function validatePeer(value) {
   if (value === null || value === undefined) return null
   if (!isObject(value)) fail('setup_peer_invalid', '对端摘要无效。')
-  if (!ROLES.has(value.role)) fail('setup_peer_invalid', '对端角色无效。')
+  const nodeId = value.nodeId ?? value.role
+  if (!NODE_IDS.includes(nodeId)) fail('setup_peer_invalid', '对端节点身份无效。')
   const peer = {
-    role: value.role,
+    nodeId,
+    role: nodeId,
     displayName: validateDisplayName(value.displayName),
     deviceId: validateDeviceId(value.deviceId),
     address: typeof value.address === 'string' && value.address ? value.address : null,
-  }
-  if (value.role === 'target') {
-    peer.linkPort = validatePort(value.linkPort, '目标端链路端口')
+    linkPort: validatePort(value.linkPort ?? TARGET_LINK_PORT, '对端链路端口'),
   }
   return peer
 }
 
+export function deriveRelationshipId(deviceId, peerDeviceId) {
+  if (!deviceId || !peerDeviceId) fail('setup_relationship_unavailable', '缺少双端设备标识，无法推导配对关系标识。')
+  return createHash('sha256').update([deviceId, peerDeviceId].sort().join('|')).digest('hex').slice(0, 32)
+}
+
+function convertLegacySetup(value) {
+  const role = value.role
+  if (!NODE_IDS.includes(role)) fail('setup_config_invalid', '启动配置的本机角色无效。')
+  const peer = isObject(value.peer) ? value.peer : null
+  const peerAddress = typeof peer?.address === 'string' && peer.address
+    ? peer.address
+    : (() => {
+        try {
+          return new URL(value.peerUrl).hostname
+        } catch {
+          return null
+        }
+      })()
+  const linkPort = role === 'target' ? value.linkPort : TARGET_LINK_PORT
+  const peerLinkPort = role === 'source'
+    ? value.peer?.linkPort ?? TARGET_LINK_PORT
+    : TARGET_LINK_PORT
+  const peerUrl = value.peerUrl ?? (peerAddress ? `http://${peerAddress}:${peerLinkPort}` : null)
+  return {
+    ...value,
+    schema: SETUP_SCHEMA,
+    version: SETUP_VERSION,
+    nodeId: role,
+    role,
+    relationshipId: value.relationshipId ?? deriveRelationshipId(value.deviceId, peer?.deviceId),
+    linkPort,
+    listenHost: value.listenHost ?? DEFAULT_NODE_LISTEN_HOST,
+    uiHost: SOURCE_UI_HOST,
+    peerUrl,
+    peer: peer ? { ...peer, linkPort: peerLinkPort, nodeId: peer.nodeId ?? peer.role } : null,
+  }
+}
+
 export function validateSetupConfig(value) {
-  if (!isObject(value) || value.schema !== SETUP_SCHEMA || value.version !== SETUP_VERSION) {
+  if (!isObject(value)) fail('setup_config_invalid', '启动配置不是受支持的对象。')
+  if (value.schema === 'dsh-warm-standby/setup@1' && value.version === 1) value = convertLegacySetup(value)
+  if (value.schema !== SETUP_SCHEMA || value.version !== SETUP_VERSION) {
     fail('setup_config_invalid', '启动配置不是受支持的 dsh-warm-standby 配置。')
   }
-  if (!ROLES.has(value.role)) fail('setup_config_invalid', '启动配置的本机角色无效。')
-  const role = value.role
+  const nodeId = validateNodeId(value.nodeId ?? value.role)
   const pairedAt = typeof value.pairedAt === 'string' ? Date.parse(value.pairedAt) : Number.NaN
   if (!Number.isFinite(pairedAt)) fail('setup_config_invalid', '启动配置缺少有效的配对时间。')
   const config = {
     schema: SETUP_SCHEMA,
     version: SETUP_VERSION,
-    role,
+    nodeId,
+    role: nodeId,
     displayName: validateDisplayName(value.displayName),
     deviceId: validateDeviceId(value.deviceId),
     pairedAt: new Date(pairedAt).toISOString(),
     pairingProtocol: value.pairingProtocol === PAIRING_PROTOCOL_VERSION ? value.pairingProtocol : PAIRING_PROTOCOL_VERSION,
+    relationshipId: typeof value.relationshipId === 'string' && value.relationshipId.trim() ? value.relationshipId.trim() : null,
     linkKeyFile: optionalAbsolutePath(value.linkKeyFile, '连接密钥文件路径'),
     uiPort: validatePort(value.uiPort, '界面端口'),
+    uiHost: SOURCE_UI_HOST,
+    linkPort: validatePort(value.linkPort ?? TARGET_LINK_PORT, '链路端口'),
+    listenHost: typeof value.listenHost === 'string' && value.listenHost ? value.listenHost : DEFAULT_NODE_LISTEN_HOST,
+    peerUrl: validatePeerUrl(value.peerUrl),
     dshHome: optionalAbsolutePath(value.dshHome, 'DSH 数据目录'),
     profile: typeof value.profile === 'string' && value.profile.trim() ? value.profile.trim() : null,
     dshExecutable: optionalAbsolutePath(value.dshExecutable, 'DSH 可执行文件'),
     peer: validatePeer(value.peer),
   }
   if (!config.linkKeyFile) fail('setup_config_invalid', '启动配置缺少连接密钥文件路径。')
-  if (role === 'source') {
-    config.peerUrl = validatePeerUrl(value.peerUrl)
-    config.linkPort = null
-    config.listenHost = null
-  } else {
-    config.peerUrl = null
-    config.linkPort = validatePort(value.linkPort, '目标端链路端口')
-    config.listenHost = typeof value.listenHost === 'string' && value.listenHost
-      ? value.listenHost
-      : DEFAULT_TARGET_LISTEN_HOST
-  }
+  if (!config.relationshipId) fail('setup_config_invalid', '启动配置缺少配对关系标识。')
   return config
 }
 
@@ -181,7 +223,7 @@ export async function writePairingSetupConfig({
   stateDir,
   role,
   linkKey,
-  targetInvite = null,
+  relationshipId = null,
   peer = null,
   settings = {},
   now = new Date(),
@@ -191,29 +233,38 @@ export async function writePairingSetupConfig({
 } = {}) {
   const effectiveStateDir = path.resolve(stateDir ?? '')
   if (!stateDir) fail('setup_state_dir_required', '缺少状态目录。')
-  if (!ROLES.has(role)) fail('setup_config_invalid', '本机角色无效。')
-  if (role === 'source' && (typeof peer?.address !== 'string' || !peer.address)) {
-    fail('setup_peer_address_missing', '源端配对结果缺少目标端地址。')
+  if (!NODE_IDS.includes(role)) fail('setup_config_invalid', '本机节点身份无效。')
+  if (typeof peer?.address !== 'string' || !peer.address) {
+    fail('setup_peer_address_missing', '配对结果缺少对端地址。')
   }
+  const peerLinkPort = peer.linkPort ?? TARGET_LINK_PORT
   const linkKeyFile = pairingKeyFilePath(effectiveStateDir)
   const config = validateSetupConfig({
     schema: SETUP_SCHEMA,
     version: SETUP_VERSION,
+    nodeId: role,
     role,
     displayName: settings.displayName,
     deviceId: settings.deviceId,
     pairedAt: (now instanceof Date ? now : new Date(now)).toISOString(),
+    relationshipId: relationshipId ?? deriveRelationshipId(settings.deviceId, peer.deviceId),
     linkKeyFile,
-    peerUrl: role === 'source' ? `http://${peer.address}:${targetInvite?.linkPort ?? TARGET_LINK_PORT}` : null,
-    uiPort: uiPort ?? (role === 'source' ? SOURCE_UI_PORT : TARGET_UI_PORT),
-    linkPort: role === 'target' ? (linkPort ?? targetInvite?.linkPort ?? TARGET_LINK_PORT) : null,
-    listenHost: role === 'target' ? (listenHost ?? DEFAULT_TARGET_LISTEN_HOST) : null,
+    peerUrl: `http://${peer.address}:${peerLinkPort}`,
+    uiPort: uiPort ?? SOURCE_UI_PORT,
+    linkPort: linkPort ?? TARGET_LINK_PORT,
+    listenHost: listenHost ?? DEFAULT_NODE_LISTEN_HOST,
     dshHome: settings.dshHome ?? null,
-    profile: role === 'source' ? (settings.profile ?? null) : null,
+    profile: settings.profile ?? null,
     dshExecutable: settings.dshExecutable ?? null,
-    peer,
+    peer: {
+      nodeId: peer.role ?? peer.nodeId,
+      role: peer.role ?? peer.nodeId,
+      displayName: peer.displayName,
+      deviceId: peer.deviceId,
+      address: peer.address,
+      linkPort: peerLinkPort,
+    },
   })
-  if (!config.peerUrl && role === 'source') fail('setup_config_invalid', '源端配置缺少目标端地址。')
   await mkdir(effectiveStateDir, { recursive: true })
   const keyText = encodeLinkKey(linkKey)
   await atomicWrite(linkKeyFile, keyText)
@@ -221,57 +272,30 @@ export async function writePairingSetupConfig({
   return config
 }
 
-export function roleEntrypoint(role) {
-  if (role === 'source') return path.join(SCRIPT_DIR, 'main.js')
-  if (role === 'target') return path.join(SCRIPT_DIR, 'receiver-main.js')
-  fail('setup_config_invalid', '启动配置的本机角色无效。')
+export function roleEntrypoint(_role) {
+  return path.join(SCRIPT_DIR, 'node-main.js')
 }
 
 export function buildRoleLaunchSpec({ config, stateDir }) {
   const normalized = validateSetupConfig(config)
   if (!stateDir) fail('setup_state_dir_required', '缺少状态目录。')
-  const common = [
+  const args = [
     '--state-dir', path.resolve(stateDir),
     '--link-key-file', normalized.linkKeyFile,
   ]
-  if (normalized.role === 'source') {
-    const args = [
-      ...common,
-      '--host', SOURCE_UI_HOST,
-      '--port', String(normalized.uiPort),
-      '--peer-url', normalized.peerUrl,
-    ]
-    if (normalized.dshExecutable) args.push('--dsh-executable', normalized.dshExecutable)
-    if (normalized.dshHome) args.push('--dsh-home', normalized.dshHome)
-    if (normalized.profile) args.push('--profile', normalized.profile)
-    const localUrl = `http://${SOURCE_UI_HOST}:${normalized.uiPort}/`
-    return {
-      role: 'source',
-      entry: roleEntrypoint('source'),
-      args,
-      localUrl,
-      healthUrl: `${localUrl}api/health`,
-    }
-  }
-  const args = [
-    ...common,
-    '--host', normalized.listenHost,
-    '--port', String(normalized.linkPort),
-    '--ui-host', TARGET_UI_HOST,
-    '--ui-port', String(normalized.uiPort),
-  ]
-  if (normalized.dshHome) args.push('--dsh-home', normalized.dshHome)
   if (normalized.dshExecutable) args.push('--dsh-executable', normalized.dshExecutable)
-  const localUrl = `http://${TARGET_UI_HOST}:${normalized.uiPort}/`
+  if (normalized.dshHome) args.push('--dsh-home', normalized.dshHome)
+  if (normalized.profile) args.push('--profile', normalized.profile)
+  const localUrl = `http://${SOURCE_UI_HOST}:${normalized.uiPort}/`
   return {
-    role: 'target',
-    entry: roleEntrypoint('target'),
+    role: normalized.nodeId,
+    entry: roleEntrypoint(normalized.nodeId),
     args,
     localUrl,
-    healthUrl: `${localUrl}api/target/status`,
+    healthUrl: `${localUrl}api/health`,
   }
 }
 
 export function setupConfigDescription(config) {
-  return `${APP_INFO.name} ${APP_INFO.version} · ${config.role === 'source' ? '源端' : '目标端'} · ${config.displayName}`
+  return `${APP_INFO.name} ${APP_INFO.version} · 节点 ${config.nodeId === 'source' ? 'A' : 'B'} · ${config.displayName}`
 }

@@ -41,10 +41,11 @@ function parseNameTimestamp(name) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : null
 }
 
-function kindRoot(stateDir, kind) {
+function kindRoot(stateDir, kind, backupsRoot = null) {
   const base = path.resolve(stateDir)
-  if (kind === 'activation-backup' || kind === 'profile-backup') return path.join(base, 'activation-backups')
-  if (kind === 'workspace-files-backup') return path.join(base, 'activation-backups', 'workspace-files')
+  const resolvedBackupsRoot = backupsRoot ? path.resolve(backupsRoot) : path.join(base, 'activation-backups')
+  if (kind === 'activation-backup' || kind === 'profile-backup') return resolvedBackupsRoot
+  if (kind === 'workspace-files-backup') return path.join(resolvedBackupsRoot, 'workspace-files')
   if (kind === 'activation-apply-old') return path.join(base, 'activation-apply')
   throw new BackupCleanupError('backup_cleanup_kind_invalid', `未知的备份类别：${String(kind)}`)
 }
@@ -122,15 +123,17 @@ async function collectReferences(stateDir) {
     }
   }
   await readRecordDir(path.resolve(stateDir), '', 'current')
-  const archiveRoot = path.join(path.resolve(stateDir), 'role-failback')
-  const archiveEntries = await readDirectoryEntries(archiveRoot)
-  for (const entry of archiveEntries) {
-    if (!entry.isDirectory()) continue
-    await readRecordDir(
-      path.join(archiveRoot, entry.name),
-      `role-failback/${entry.name}/`,
-      'archive',
-    )
+  for (const archiveDirectory of ['role-failback', 'activation-rollbacks']) {
+    const archiveRoot = path.join(path.resolve(stateDir), archiveDirectory)
+    const archiveEntries = await readDirectoryEntries(archiveRoot)
+    for (const entry of archiveEntries) {
+      if (!entry.isDirectory()) continue
+      await readRecordDir(
+        path.join(archiveRoot, entry.name),
+        `${archiveDirectory}/${entry.name}/`,
+        'archive',
+      )
+    }
   }
   return references
 }
@@ -158,26 +161,27 @@ function inventoryEntry({ kind, name, createdAt, modifiedAt, files, bytes, refer
 /**
  * Read-only inventory of target rollback backups and activation-apply old data.
  * It only walks known backup roots and never deletes anything. Current record
- * references are protected; role-failback records are read only to mark
- * archived references (they are not themselves cleanup candidates).
+ * references are protected; legacy role-failback and activation-rollbacks
+ * records are read only to mark archived references (they are not themselves
+ * cleanup candidates).
  */
-export async function inspectTargetBackups(stateDir) {
+export async function inspectTargetBackups(stateDir, { backupsRoot = null } = {}) {
   if (typeof stateDir !== 'string' || !stateDir) {
     throw new BackupCleanupError('backup_inventory_state_dir_missing', '目标端状态目录不可用，无法盘点备份。')
   }
   const base = path.resolve(stateDir)
   const references = await collectReferences(base)
   const candidates = []
-  const backupsRoot = path.join(base, 'activation-backups')
-  for (const entry of await readDirectoryEntries(backupsRoot)) {
+  const effectiveBackupsRoot = backupsRoot ? path.resolve(backupsRoot) : path.join(base, 'activation-backups')
+  for (const entry of await readDirectoryEntries(effectiveBackupsRoot)) {
     if (!entry.isDirectory()) continue
     if (entry.name.startsWith('dsh-')) {
-      candidates.push({ kind: 'activation-backup', name: entry.name, directory: path.join(backupsRoot, entry.name) })
+      candidates.push({ kind: 'activation-backup', name: entry.name, directory: path.join(effectiveBackupsRoot, entry.name) })
     } else if (entry.name.startsWith('profile-')) {
-      candidates.push({ kind: 'profile-backup', name: entry.name, directory: path.join(backupsRoot, entry.name) })
+      candidates.push({ kind: 'profile-backup', name: entry.name, directory: path.join(effectiveBackupsRoot, entry.name) })
     }
   }
-  const workspaceRoot = path.join(backupsRoot, 'workspace-files')
+  const workspaceRoot = path.join(effectiveBackupsRoot, 'workspace-files')
   for (const entry of await readDirectoryEntries(workspaceRoot)) {
     if (!entry.isDirectory()) continue
     candidates.push({ kind: 'workspace-files-backup', name: entry.name, directory: path.join(workspaceRoot, entry.name) })
@@ -241,20 +245,21 @@ export async function inspectTargetBackups(stateDir) {
     generatedAt: new Date().toISOString(),
     entries,
     totals,
-    note: '仅盘点 activation-backups 与 activation-apply 中的旧备份/旧数据；不包含 staging、workspace-files-staging 当前镜像、activation-preview 缓存与 role-failback 归档记录本身。清理为永久删除，不会自动执行。',
+    note: '仅盘点 activation-backups 与 activation-apply 中的旧备份/旧数据；不包含 staging、workspace-files-staging 当前镜像、activation-preview 缓存与历史归档记录本身。清理为永久删除，不会自动执行。',
   }
 }
 
 /**
  * Delete explicitly selected old backups after re-validating references.
  * Current-record references are always refused. Backups referenced only by
- * historical role-failback records require acknowledgeArchived:true.
+ * historical archive records require acknowledgeArchived:true.
  */
 export async function cleanupTargetBackups({
   stateDir,
   targets = [],
   confirm = false,
   acknowledgeArchived = false,
+  backupsRoot = null,
 } = {}) {
   if (confirm !== true) {
     throw new BackupCleanupError('backup_cleanup_confirmation_required', '清理备份必须显式提交 confirm:true。')
@@ -277,7 +282,7 @@ export async function cleanupTargetBackups({
     }
     unique.set(`${kind}\u0000${name}`, { kind, name })
   }
-  const inventory = await inspectTargetBackups(stateDir)
+  const inventory = await inspectTargetBackups(stateDir, { backupsRoot })
   const byKey = new Map(inventory.entries.map(entry => [`${entry.kind}\u0000${entry.name}`, entry]))
   const selected = []
   for (const [key, target] of unique) {
@@ -299,7 +304,7 @@ export async function cleanupTargetBackups({
       const refs = entry.references.filter(item => item.source === 'archive').map(item => item.record).join('、')
       throw new BackupCleanupError(
         'backup_cleanup_archived_reference',
-        `备份“${entry.name}”仍被历史归档记录引用（${refs || 'role-failback'}）；如需清理，请明确确认旧归档记录将失去对应备份。`,
+        `备份“${entry.name}”仍被历史归档记录引用（${refs || '历史归档'}）；如需清理，请明确确认旧归档记录将失去对应备份。`,
       )
     }
     selected.push(entry)
@@ -308,7 +313,7 @@ export async function cleanupTargetBackups({
   let freedBytes = 0
   let freedFiles = 0
   for (const entry of selected) {
-    const root = kindRoot(stateDir, entry.kind)
+    const root = kindRoot(stateDir, entry.kind, backupsRoot)
     const target = path.resolve(root, entry.name)
     if (!target.startsWith(`${root}${path.sep}`)) {
       throw new BackupCleanupError('backup_cleanup_target_invalid', `备份路径越界：${entry.name}`)

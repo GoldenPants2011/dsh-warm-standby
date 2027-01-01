@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { compareManifestToBaseline } from './incremental.js'
 import { LINK_PROTOCOL, LinkError } from './link-crypto.js'
-import { createInitialRoleState } from './role-state.js'
 
 function emptyTargetManifest(currentManifest) {
   return {
@@ -56,14 +55,14 @@ function uploadFilePath(currentManifest, upload) {
 export async function syncToStaging({
   currentManifest,
   client,
-  sourceRole = createInitialRoleState('source'),
+  relationship = null,
   onProgress = null,
   automation = null,
 }) {
   if (!currentManifest?.ready) {
     throw new LinkError('source_manifest_not_ready', '源端清单尚未就绪，不能同步到目标暂存。')
   }
-  const stateResponse = await client.stagingState()
+  const stateResponse = await client.stagingState({ relationship })
   const targetState = stateResponse.state?.exists ? stateResponse.state : null
   const baselineManifest = targetState ? targetState.manifest : emptyTargetManifest(currentManifest)
   const baselineRecord = {
@@ -109,7 +108,7 @@ export async function syncToStaging({
     batchId,
     baseUpdatedAt: targetState?.updatedAt ?? null,
     sourceManifest: currentManifest,
-    sourceRole,
+    relationship,
     operations,
     ...(typeof automation === 'string' && automation ? { automation } : {}),
   })

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { readWorkspaceState } from './environment.js'
+import { isActiveNode, relationshipSummary } from './relationship.js'
 import { snapshotDshActivity } from './source-idle.js'
 
 export const AUTO_SYNC_SCHEMA = 'dsh-warm-standby/auto-sync@1'
@@ -281,16 +282,6 @@ function defaultClearTimer(timer) {
   if (timer) clearTimeout(timer)
 }
 
-function roleSummary(role) {
-  if (!role || typeof role !== 'object') return null
-  return {
-    state: role.state ?? null,
-    owner: role.owner ?? null,
-    generation: Number.isInteger(role.generation) ? role.generation : null,
-    activationId: role.activationId ?? null,
-  }
-}
-
 function describeSessionActivity(activity) {
   const parts = []
   if (Number.isInteger(activity?.activeTurns) && activity.activeTurns > 0) {
@@ -334,7 +325,9 @@ export function createAutoSyncController({
   let timer = null
   let running = false
   let busySyncing = false
-  let phase = { state: 'waiting', reason: 'starting', message: '正在等待首次活动检测。' }
+  let phase = config.enabled
+    ? { state: 'waiting', reason: 'starting', message: '正在等待首次活动检测。' }
+    : { state: 'disabled', reason: 'auto_sync_disabled', message: '自动同步已关闭。' }
   let lastObservedSignature = null
   let lastChangeAtMs = null
   let lastSnapshot = null
@@ -353,9 +346,6 @@ export function createAutoSyncController({
   let nextAttemptAtMs = 0
   let lastHeartbeatSentAt = null
   let lastHeartbeatError = null
-  let targetGuard = null
-  let targetAutoSyncEnabled = null
-  let targetFlowGates = null
   let lastSessionBusy = false
 
   const nowMs = () => now().getTime()
@@ -393,37 +383,22 @@ export function createAutoSyncController({
         message: '无法读取源端角色状态，自动同步暂停。',
       }
     }
-    if (role.state !== 'active' || role.owner !== 'source') {
+    if (!isActiveNode(role)) {
       return {
         state: 'paused',
-        reason: 'source_not_active',
-        message: '源端当前不是活动写者（已写栅栏或所有权已翻转）；自动同步已暂停，不会向目标推送。',
+        reason: 'node_not_active',
+        message: '本机当前是待命节点；只有活动节点会向待命端同步。',
+      }
+    }
+    if (role.handover) {
+      return {
+        state: 'paused',
+        reason: 'handover_in_progress',
+        message: '本机正在进行计划内提升；提升完成前自动同步暂停。',
       }
     }
     if (peerConfigured !== true) {
-      return { state: 'paused', reason: 'peer_not_configured', message: '尚未配置目标接收端或连接密钥；自动同步暂停。' }
-    }
-    if (targetAutoSyncEnabled === null) {
-      return {
-        state: 'paused',
-        reason: 'target_auto_sync_unknown',
-        message: '尚未取得目标端自动同步开关状态；需要两端都开启才会自动推送。',
-      }
-    }
-    if (targetAutoSyncEnabled !== true) {
-      return {
-        state: 'paused',
-        reason: 'target_auto_sync_disabled',
-        message: '目标端已关闭自动同步；需要两端都开启才会自动推送。',
-      }
-    }
-    const autoSyncLock = targetFlowGates?.actions?.autoSync
-    if (autoSyncLock?.locked === true) {
-      return {
-        state: 'paused',
-        reason: 'target_flow_locked',
-        message: autoSyncLock.message ?? '目标端已进入写入或所有权翻转阶段，自动同步已暂停。',
-      }
+      return { state: 'paused', reason: 'peer_not_configured', message: '尚未配置对端接收端或连接密钥；自动同步暂停。' }
     }
     if (snapshotError) {
       return { state: 'error', reason: 'activity_scan_failed', message: `活动检测失败：${snapshotError.message ?? snapshotError}` }
@@ -533,7 +508,7 @@ export function createAutoSyncController({
       generatedAt: iso(t),
       pollMs: config.pollMs,
       quietMs: config.quietMs,
-      sourceRole: roleSummary(role),
+      relationship: relationshipSummary(role),
       activity: {
         drained,
         quietForMs: quiet,
@@ -568,29 +543,15 @@ export function createAutoSyncController({
   async function sendHeartbeatSafe() {
     if (peerConfigured !== true || typeof sendHeartbeat !== 'function') return
     try {
-      const response = await sendHeartbeat(buildHeartbeat(nowMs()))
+      await sendHeartbeat(buildHeartbeat(nowMs()))
       lastHeartbeatSentAt = iso(nowMs())
       lastHeartbeatError = null
-      if (response && typeof response === 'object' && Object.prototype.hasOwnProperty.call(response, 'startupGuard')) {
-        targetGuard = response.startupGuard ?? null
-      }
-      if (response && typeof response === 'object' && typeof response.autoSyncEnabled === 'boolean') {
-        targetAutoSyncEnabled = response.autoSyncEnabled
-      } else {
-        targetAutoSyncEnabled = null
-      }
-      targetFlowGates = response && typeof response === 'object' && Object.prototype.hasOwnProperty.call(response, 'flowGates')
-        ? (response.flowGates ?? null)
-        : null
     } catch (error) {
       lastHeartbeatError = {
         code: error?.code ?? 'heartbeat_failed',
         message: error?.message ?? String(error),
         at: iso(nowMs()),
       }
-      targetGuard = null
-      targetAutoSyncEnabled = null
-      targetFlowGates = null
     }
   }
 
@@ -712,10 +673,7 @@ export function createAutoSyncController({
       const evaluated = evaluatePhase(t)
       setPhase(evaluated)
       await sendHeartbeatSafe()
-      const bothEnabled = config.enabled === true
-        && peerConfigured === true
-        && targetAutoSyncEnabled === true
-        && targetFlowGates?.actions?.autoSync?.locked !== true
+      const bothEnabled = config.enabled === true && peerConfigured === true
       if (!bothEnabled) {
         lastSnapshot = null
         lastObservedSignature = null
@@ -750,17 +708,13 @@ export function createAutoSyncController({
     try {
       const t = nowMs()
       await refresh(t)
-      if (!role || role.state !== 'active' || role.owner !== 'source') {
-        throw new AutoSyncError('role_state_not_active', '本机当前不是活动写者（已写栅栏或所有权已翻转），不能同步到目标暂存。')
+      if (!role || !isActiveNode(role) || role.handover) {
+        throw new AutoSyncError('node_not_active', '本机当前不是活动节点（或正在提升），不能向待命端同步。')
       }
       if (peerConfigured !== true) {
         throw new AutoSyncError('staging_not_configured', '尚未配置目标接收端或连接密钥。')
       }
       await sendHeartbeatSafe()
-      const autoSyncLock = targetFlowGates?.actions?.autoSync
-      if (autoSyncLock?.locked === true) {
-        throw new AutoSyncError(autoSyncLock.code ?? 'stage_locked', autoSyncLock.message ?? '目标端已进入写入或所有权翻转阶段，不能执行同步。')
-      }
       if (snapshotError) {
         throw new AutoSyncError('activity_scan_failed', `活动检测失败：${snapshotError.message ?? snapshotError}`)
       }
@@ -819,9 +773,8 @@ export function createAutoSyncController({
       message: phase.message ?? null,
       configured: peerConfigured === true,
       syncing: busySyncing,
-      sourceRole: roleSummary(role),
+      relationship: relationshipSummary(role),
       roleError: roleError ? { code: roleError.code ?? 'role_state_error', message: roleError.message } : null,
-      targetFlowGates,
       activity: snapshot
         ? {
             ok: snapshot.ok === true,
@@ -867,8 +820,6 @@ export function createAutoSyncController({
         lastSentAt: lastHeartbeatSentAt,
         lastError: lastHeartbeatError,
       },
-      targetGuard: targetGuard ?? null,
-      targetAutoSyncEnabled,
       serverTime: iso(t),
     }
   }

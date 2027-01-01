@@ -8,6 +8,7 @@ const form = {
   dshHome: '',
   profile: 'desktop',
   dshExecutable: '',
+  paths: {},
 }
 let appState = null
 let initialized = false
@@ -23,7 +24,7 @@ const DEFAULT_HERO_SUBTITLE = '同一局域网内，两端一起开始广播、�
 const HISTORY_HERO_SUBTITLE = '这台电脑已经拥有角色状态和/或配对配置。它会以现有角色加入本次配对，不会重置角色状态或自动迁移所有权；确认后只更新对端地址和连接密钥。'
 
 function roleLabel(role) {
-  return role === 'source' ? '源端' : role === 'target' ? '目标端' : '未选择'
+  return role === 'source' ? '节点 A（源端机器）' : role === 'target' ? '节点 B（目标机器）' : '未选择'
 }
 
 function terminalKindLabel(kind) {
@@ -136,6 +137,11 @@ function initializeForm(state) {
   form.dshHome = local.dshHome ?? defaults.dshHome ?? ''
   form.profile = local.profile ?? defaults.profile ?? 'desktop'
   form.dshExecutable = local.dshExecutable ?? defaults.dshExecutable ?? ''
+  form.paths = {}
+  for (const entry of state.localPaths?.entries ?? []) {
+    form.paths[entry.key] = entry.path
+  }
+  renderLocalPathFields(state)
   initialized = true
   const values = [
     [elms.inputName, form.displayName],
@@ -145,6 +151,35 @@ function initializeForm(state) {
   ]
   for (const [input, value] of values) input.value = value ?? ''
   updateSetupFields()
+}
+
+function renderLocalPathFields(state) {
+  const container = elms.localPathsFields
+  if (!container) return
+  container.replaceChildren()
+  for (const entry of state.localPaths?.entries ?? []) {
+    const id = `input-path-${entry.key}`
+    const input = document.createElement('input')
+    input.id = id
+    input.type = 'text'
+    input.autocomplete = 'off'
+    input.spellcheck = false
+    input.value = form.paths[entry.key] ?? entry.path
+    input.disabled = busy
+    input.addEventListener('input', event => {
+      form.paths[entry.key] = event.target.value
+    })
+    const hint = document.createElement('p')
+    hint.className = 'hint'
+    hint.textContent = `${entry.path === entry.defaultPath ? '默认位置' : '自定义位置'}${entry.exists === false ? '；目录尚不存在，保存后会使用此路径' : ''}`
+    const field = document.createElement('div')
+    field.className = 'field'
+    const label = document.createElement('label')
+    label.htmlFor = id
+    label.textContent = entry.label
+    field.append(label, input, hint)
+    container.append(field)
+  }
 }
 
 function updateSetupFields() {
@@ -176,6 +211,12 @@ function updateSetupFields() {
     }
   }
   elms.btnStart.disabled = busy || !role
+  if (elms.btnSavePaths) elms.btnSavePaths.disabled = busy
+  if (elms.localPathsStatus) {
+    elms.localPathsStatus.textContent = appState?.localPathsConfigured
+      ? '本机目录已保存并固定；配对后由 active 面板查看和清理。'
+      : '请先保存本机目录，之后才能开始广播配对邀请。'
+  }
 }
 
 function acceptState(next) {
@@ -696,6 +737,11 @@ function startPairing() {
     render()
     return
   }
+  if (!appState?.localPathsConfigured) {
+    actionError = '请先点击“保存本机目录配置”，再开始广播配对邀请。'
+    render()
+    return
+  }
   const body = {
     role: form.role,
     displayName,
@@ -704,6 +750,17 @@ function startPairing() {
     ...(form.dshExecutable.trim() ? { dshExecutable: form.dshExecutable.trim() } : {}),
   }
   void postAction('/api/onboarding/start', body)
+}
+
+function saveLocalPaths() {
+  if (busy) return
+  actionError = null
+  const paths = {}
+  for (const entry of appState?.localPaths?.entries ?? []) {
+    const value = form.paths[entry.key]
+    if (typeof value === 'string' && value.trim()) paths[entry.key] = value.trim()
+  }
+  void postAction('/api/onboarding/paths', { paths })
 }
 
 function chooseRole(role) {
@@ -728,7 +785,8 @@ function init() {
     'executable-hint', 'terminal-note', 'page-title', 'page-subtitle', 'setup-title',
     'btn-start', 'discovery-title', 'discovery-subtitle',
     'discovery-role', 'btn-stop', 'broadcast-countdown', 'discovery-content',
-    'paired-message', 'paired-error', 'paired-hint',
+    'paired-message', 'paired-error', 'paired-hint', 'local-paths-fields',
+    'btn-save-paths', 'local-paths-status',
   ]) {
     const camel = id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())
     elms[camel] = el(id)
@@ -740,6 +798,7 @@ function init() {
   elms.roleSource.addEventListener('click', () => chooseRole('source'))
   elms.roleTarget.addEventListener('click', () => chooseRole('target'))
   elms.btnStart.addEventListener('click', () => startPairing())
+  elms.btnSavePaths?.addEventListener('click', () => saveLocalPaths())
   elms.btnStop.addEventListener('click', () => { void postAction('/api/onboarding/stop', {}) })
   for (const input of [elms.inputName, elms.inputDshHome, elms.inputProfile, elms.inputExecutable]) {
     input.addEventListener('keydown', event => {

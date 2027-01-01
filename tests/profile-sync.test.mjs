@@ -15,7 +15,7 @@ import {
   readProfileStagingState,
   syncProfileToTarget,
 } from '../src/profile-sync.js'
-import { createInitialRoleState } from '../src/role-state.js'
+import { prepareRelationshipPair, senderRelationship } from './helpers/relationship-fixture.mjs'
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
@@ -124,11 +124,11 @@ test('profile staging transfers chunks, verifies hashes and commits a separate s
   const profileDir = await createProfileFixture(root)
   const stateDir = path.join(root, 'receiver-state')
   const store = new ProfileStagingStore({ stateDir })
-  const sourceRole = { state: 'active', owner: 'source', generation: 1 }
+  const relationship = senderRelationship()
   const client = {
     chunkBytes: 7,
     async profileBegin(payload) {
-      return store.begin({ ...payload, sourceRole })
+      return store.begin({ ...payload, relationship })
     },
     async sendProfileChunk({ syncId, relativePath, offset, data }) {
       return store.writeChunkPacket(chunkPacket({ syncId, relativePath, offset, data }))
@@ -174,11 +174,11 @@ test('profile staging rejects path traversal, excluded plugins and mismatched pa
   const { inventory } = await buildProfileSyncInventory({ profileDir })
   const stateDir = path.join(root, 'receiver-state')
   const store = new ProfileStagingStore({ stateDir })
-  const sourceRole = { state: 'active', owner: 'source', generation: 1 }
+  const relationship = senderRelationship()
   await assert.rejects(
     () => store.begin({
       syncId: 'sync-traversal-1',
-      sourceRole,
+      relationship,
       inventory: {
         ...inventory,
         files: [{ relativePath: '../escape.txt', sizeBytes: 1, sha256: 'a'.repeat(64) }],
@@ -189,7 +189,7 @@ test('profile staging rejects path traversal, excluded plugins and mismatched pa
   await assert.rejects(
     () => store.begin({
       syncId: 'sync-excluded-1',
-      sourceRole,
+      relationship,
       inventory: {
         ...inventory,
         bundles: [...inventory.bundles, { name: 'dsh-lan-migration', installedVersion: '1.0.0' }],
@@ -199,7 +199,7 @@ test('profile staging rejects path traversal, excluded plugins and mismatched pa
   )
 
   const syncId = 'sync-tamper-1'
-  await store.begin({ syncId, sourceRole, inventory })
+  await store.begin({ syncId, relationship, inventory })
   await assert.rejects(
     () => store.finish({ syncId }),
     error => error instanceof ProfileSyncError && error.code === 'profile_staging_size_mismatch',
@@ -239,7 +239,8 @@ test('encrypted link profile endpoints stage the profile under the receiver stat
   await mkdir(stateDir, { recursive: true })
   const linkKey = randomBytes(32)
   const tracker = createOperationTracker()
-  const server = createReceiverServer({ stateDir, linkKey, progress: tracker })
+  const pair = await prepareRelationshipPair({ noStoreStateDir: stateDir })
+  const server = createReceiverServer({ stateDir, linkKey, progress: tracker, relationshipStore: pair.receiverRelationshipStore })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -247,8 +248,8 @@ test('encrypted link profile endpoints stage the profile under the receiver stat
   t.after(() => new Promise(resolve => server.close(() => resolve())))
   const baseUrl = `http://127.0.0.1:${server.address().port}`
   const client = new LinkClient({ baseUrl, key: linkKey, chunkBytes: 32 })
-  const sourceRole = createInitialRoleState('source')
-  const result = await syncProfileToTarget({ profileDir, client, sourceRole })
+  const { sender: relationship } = pair
+  const result = await syncProfileToTarget({ profileDir, client, relationship })
   assert.equal(result.synced, true)
   const receiveOperation = tracker.list().find(item => item.key === 'profile-receive')
   assert.equal(receiveOperation?.state, 'completed')

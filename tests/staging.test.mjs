@@ -9,11 +9,11 @@ import { buildInventoryManifest } from '../src/manifest.js'
 import { LinkClient } from '../src/link-client.js'
 import { LinkError } from '../src/link-crypto.js'
 import { createReceiverServer } from '../src/receiver-server.js'
-import { RoleStateStore } from '../src/role-state.js'
+import { createNodeConsole } from '../src/console-server.js'
 import { readStagingState } from '../src/staging-engine.js'
-import { createStandbyServer } from '../src/server.js'
 import { syncToStaging } from '../src/staging-sync.js'
-import { writeAutoSyncConfig } from '../src/auto-sync.js'
+import { RelationshipStore } from '../src/relationship.js'
+import { prepareRelationshipPair, senderRelationship } from './helpers/relationship-fixture.mjs'
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
 
@@ -102,6 +102,9 @@ async function createSourceFixture(t) {
     env: { DSH_VERSION: '0.4.1-alpha.1' },
     discoverExecutable: false,
   }
+  const stateDir = path.join(root, 'receiver-state')
+  const stagingDir = path.join(root, 'receiver-staging')
+  const pair = await prepareRelationshipPair({ noStoreStateDir: stateDir })
   return {
     root,
     dshHome,
@@ -117,8 +120,11 @@ async function createSourceFixture(t) {
     linkKey,
     keyFile,
     detectionOptions,
-    stateDir: path.join(root, 'receiver-state'),
-    stagingDir: path.join(root, 'receiver-staging'),
+    stateDir,
+    stagingDir,
+    sourceState: pair.senderState,
+    sender: pair.sender,
+    receiverStore: pair.receiverRelationshipStore,
   }
 }
 
@@ -136,6 +142,7 @@ async function startReceiver(t, fixture) {
     stateDir: fixture.stateDir,
     stagingDir: fixture.stagingDir,
     linkKey: fixture.linkKey,
+    relationshipStore: fixture.receiverStore,
   })
   const baseUrl = await listen(server)
   t.after(() => new Promise(resolve => server.close(() => resolve())))
@@ -177,7 +184,7 @@ test('initial full staging sync, incremental append sync and target-side verific
   const initialManifest = await buildSourceManifest(fixture)
   assert.equal(initialManifest.ready, true)
 
-  const first = await syncToStaging({ currentManifest: initialManifest, client })
+  const first = await syncToStaging({ currentManifest: initialManifest, client, relationship: fixture.sender })
   assert.equal(first.synced, true)
   assert.equal(first.unchanged, false)
   assert.equal(first.summary.sessions.added, 1)
@@ -225,7 +232,7 @@ test('initial full staging sync, incremental append sync and target-side verific
   )), fixture.fileF)
   assert.deepEqual(await readFile(path.join(fixture.stagingDir, 'storages/workspace.json')), await readFile(fixture.workspaceFile))
 
-  const second = await syncToStaging({ currentManifest: initialManifest, client })
+  const second = await syncToStaging({ currentManifest: initialManifest, client, relationship: fixture.sender })
   assert.equal(second.unchanged, true)
   assert.equal(second.synced, false)
   assert.equal(second.target.exists, true)
@@ -233,7 +240,7 @@ test('initial full staging sync, incremental append sync and target-side verific
   const imageBDigest = await addIncrementalSourceChanges(fixture)
   const changedManifest = await buildSourceManifest(fixture)
   assert.equal(changedManifest.ready, true)
-  const third = await syncToStaging({ currentManifest: changedManifest, client })
+  const third = await syncToStaging({ currentManifest: changedManifest, client, relationship: fixture.sender })
   assert.equal(third.synced, true)
   assert.equal(third.unchanged, false)
   assert.equal(third.summary.sessions.appended, 1)
@@ -282,215 +289,101 @@ test('receiver rejects tampered attachment content before committing staging', a
     badBytes,
   )
   await assert.rejects(
-    () => syncToStaging({ currentManifest: manifest, client }),
+    () => syncToStaging({ currentManifest: manifest, client, relationship: fixture.sender }),
     error => error instanceof LinkError && error.code === 'staged_object_digest_mismatch',
   )
   const state = await readStagingState({ stateDir: fixture.stateDir, stagingDir: fixture.stagingDir })
   assert.equal(state, null)
 })
 
-test('source Web API reports target status and syncs to the receiver', async t => {
+
+test('console reports the active node and syncs to the standby snapshot', async t => {
   const fixture = await createSourceFixture(t)
   const receiverBaseUrl = await startReceiver(t, fixture)
-  const sourceServer = createStandbyServer({
-    detectionOptions: fixture.detectionOptions,
-    stateDir: path.join(fixture.root, 'source-state'),
+  const sourceStore = new RelationshipStore({ stateDir: path.join(fixture.root, 'source-state'), nodeId: 'source' })
+  await sourceStore.write(fixture.sourceState)
+  const consoleServer = createNodeConsole({
+    stateDir: sourceStore.stateDir,
+    nodeId: 'source',
+    relationshipStore: sourceStore,
     peerUrl: receiverBaseUrl,
     linkKeyFile: fixture.keyFile,
-    linkChunkBytes: 64,
+    detectionOptions: fixture.detectionOptions,
   })
-  const sourceBaseUrl = await listen(sourceServer)
-  t.after(() => new Promise(resolve => sourceServer.close(() => resolve())))
+  const consoleBaseUrl = await listen(consoleServer)
+  t.after(() => new Promise(resolve => consoleServer.close(() => resolve())))
 
-  const before = await (await fetch(`${sourceBaseUrl}/api/staging/status`)).json()
-  assert.equal(before.configured, true)
-  assert.equal(before.online, true)
-  assert.equal(before.target.exists, false)
-  assert.equal(before.roleState.local.localRole, 'source')
-  assert.equal(before.roleState.local.state, 'active')
-  assert.equal(before.roleState.target.localRole, 'target')
-  assert.equal(before.roleState.target.state, 'standby')
-  assert.equal(before.roleState.check.ok, true)
+  const before = await (await fetch(`${consoleBaseUrl}/api/status`)).json()
+  assert.equal(before.ok, true)
+  assert.equal(before.localIsActive, true)
+  assert.equal(before.canControl, true)
+  assert.equal(before.peer.online, true)
+  assert.equal(before.peer.status.staging.exists, false)
 
-  const syncResponse = await fetch(`${sourceBaseUrl}/api/staging/sync`, { method: 'POST' })
+  const syncResponse = await fetch(`${consoleBaseUrl}/api/staging/sync`, { method: 'POST' })
   const syncText = await syncResponse.text()
   assert.equal(syncResponse.status, 200, syncText)
   const syncBody = JSON.parse(syncText)
   assert.equal(syncBody.ok, true)
   assert.equal(syncBody.result.synced, true)
   assert.equal(syncBody.result.summary.sessions.added, 1)
-  assert.equal(syncBody.result.target.exists, true)
 
-  const after = await (await fetch(`${sourceBaseUrl}/api/staging/status`)).json()
-  assert.equal(after.online, true)
-  assert.equal(after.target.exists, true)
-  assert.equal(after.target.sessions.count, 1)
-  assert.equal(after.target.attachments.counts.verifiedObjects, 2)
-  assert.equal(after.roleState.check.ok, true)
+  await consoleServer.refreshPeerStatus()
+  const after = await (await fetch(`${consoleBaseUrl}/api/status`)).json()
+  assert.equal(after.peer.online, true)
+  assert.equal(after.peer.status.staging.exists, true)
+  assert.equal(after.peer.status.staging.sessions.count, 1)
+  assert.equal(after.peer.status.staging.attachments.counts.verifiedObjects, 2)
+  assert.equal(after.pair.ok, true)
 })
 
-test('staging writes are blocked when the target role is not standby', async t => {
+test('a standby node console is read-only and refuses sync', async t => {
+  const fixture = await createSourceFixture(t)
+  const consoleServer = createNodeConsole({
+    stateDir: fixture.stateDir,
+    nodeId: 'target',
+    relationshipStore: fixture.receiverStore,
+    peerUrl: 'http://127.0.0.1:1',
+    linkKeyFile: fixture.keyFile,
+    detectionOptions: fixture.detectionOptions,
+  })
+  const consoleBaseUrl = await listen(consoleServer)
+  t.after(() => new Promise(resolve => consoleServer.close(() => resolve())))
+  const status = await (await fetch(`${consoleBaseUrl}/api/status`)).json()
+  assert.equal(status.localIsActive, false)
+  assert.equal(status.canControl, false)
+  assert.ok(status.blockers.some(item => item.code === 'peer_offline'))
+  const response = await fetch(`${consoleBaseUrl}/api/staging/sync`, { method: 'POST' })
+  assert.equal(response.status, 409)
+  assert.equal((await response.json()).error, 'node_not_active')
+})
+
+test('receiver rejects staging writes when both nodes claim the same epoch as active', async t => {
   const fixture = await createSourceFixture(t)
   const receiverBaseUrl = await startReceiver(t, fixture)
   const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
   const manifest = await buildSourceManifest(fixture)
-  const targetStore = new RoleStateStore({ stateDir: fixture.stateDir, localRole: 'target' })
-  const target = await targetStore.ensure()
-  await targetStore.write({
-    ...target,
-    state: 'active',
-    owner: 'target',
-    generation: 2,
-    activationId: 'activation-1',
-  })
+  const target = await fixture.receiverStore.read()
+  await fixture.receiverStore.write({ ...target, activeNodeId: 'target', updatedAt: new Date().toISOString() })
   await assert.rejects(
-    () => syncToStaging({ currentManifest: manifest, client }),
-    error => error instanceof LinkError && error.code === 'role_state_target_not_standby',
+    () => syncToStaging({ currentManifest: manifest, client, relationship: fixture.sender }),
+    error => error instanceof LinkError && error.code === 'relationship_split_brain',
   )
   assert.equal(await readStagingState({ stateDir: fixture.stateDir, stagingDir: fixture.stagingDir }), null)
 })
 
-test('source Web API refuses staging sync while its local role is fenced', async t => {
-  const fixture = await createSourceFixture(t)
-  const receiverBaseUrl = await startReceiver(t, fixture)
-  const sourceStateDir = path.join(fixture.root, 'source-state-fenced')
-  const sourceServer = createStandbyServer({
-    detectionOptions: fixture.detectionOptions,
-    stateDir: sourceStateDir,
-    peerUrl: receiverBaseUrl,
-    linkKeyFile: fixture.keyFile,
-    linkChunkBytes: 64,
-  })
-  const sourceBaseUrl = await listen(sourceServer)
-  t.after(() => new Promise(resolve => sourceServer.close(() => resolve())))
-
-  const sourceStore = new RoleStateStore({ stateDir: sourceStateDir, localRole: 'source' })
-  const initial = await sourceStore.ensure()
-  await sourceStore.write({
-    ...initial,
-    state: 'fenced',
-    owner: 'source',
-    generation: 1,
-    activationId: 'activation-1',
-  })
-  const response = await fetch(`${sourceBaseUrl}/api/staging/sync`, { method: 'POST' })
-  assert.equal(response.status, 409)
-  assert.equal((await response.json()).error, 'role_state_not_active')
-})
-
-test('source activation preflight queries the target role and reports blockers', async t => {
-  const fixture = await createSourceFixture(t)
-  const targetDshHome = path.join(fixture.root, 'target-dsh')
-  const targetProfileDir = path.join(targetDshHome, 'profiles', 'desktop')
-  await writeFileAt(path.join(targetProfileDir, 'package.json'), JSON.stringify({
-    name: 'dsh-profile-desktop',
-    dsh: { profile: { bundles: ['demo-bundle'] } },
-    dependencies: {},
-  }, null, 2))
-  const targetExecutable = path.join(fixture.root, 'DeepSeek Harness.exe')
-  await writeFile(targetExecutable, 'fixture executable', 'utf8')
-
-  const receiverServer = createReceiverServer({
-    stateDir: fixture.stateDir,
-    stagingDir: fixture.stagingDir,
-    linkKey: fixture.linkKey,
-    dshHome: targetDshHome,
-    dshExecutable: targetExecutable,
-    systemProbe: async () => ({
-      dshProcessCount: 0,
-      explorerSessionCount: 1,
-      dshExecutableVersion: '0.4.1-alpha.1',
-    }),
-  })
-  const receiverBaseUrl = await listen(receiverServer)
-  t.after(() => new Promise(resolve => receiverServer.close(() => resolve())))
-
-  const manifest = await buildSourceManifest(fixture)
-  const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
-  const sync = await syncToStaging({ currentManifest: manifest, client })
-  assert.equal(sync.synced, true)
-
-  const sourceServer = createStandbyServer({
-    detectionOptions: fixture.detectionOptions,
-    stateDir: path.join(fixture.root, 'source-state-preflight'),
-    peerUrl: receiverBaseUrl,
-    linkKeyFile: fixture.keyFile,
-    linkChunkBytes: 64,
-  })
-  const sourceBaseUrl = await listen(sourceServer)
-  t.after(() => new Promise(resolve => sourceServer.close(() => resolve())))
-
-  const response = await fetch(`${sourceBaseUrl}/api/activation/preflight`)
-  const body = await response.json()
-  assert.equal(response.status, 200, JSON.stringify(body))
-  assert.equal(body.ready, false)
-  assert.equal(body.source.manifestReady, true)
-  assert.equal(body.roleState.check.ok, true)
-  assert.equal(body.target.staging.exists, true)
-  assert.equal(body.target.staging.sessions.count, 1)
-  const codes = new Set(body.blockers.map(item => item.code))
-  assert.ok(codes.has('workspace_files_not_synced'))
-  assert.ok(codes.has('target_workspace_mapping_missing'))
-  assert.equal(body.target.pathMapping.supported, true)
-  assert.equal(body.target.workspaceRegistry.supported, true)
-  assert.equal(body.target.workspaceRegistry.totalWorkspaces, 1)
-  assert.equal(body.target.workspaceRegistry.mappedWorkspaces, 0)
-  assert.equal(body.target.workspaceRegistry.ok, false)
-  assert.equal(body.target.sessionAlignment.summary.totalSessions, 1)
-  assert.equal(body.target.sessionAlignment.summary.missingCwd, 1)
-  assert.equal(body.credentials.sync.sameAccountVerified, false)
-  assert.equal(body.credentials.sync.credentialSyncEnabled, false)
-  assert.equal(body.credentials.sync.defaultPolicy.loginGrants, 'never')
-  assert.equal(body.credentials.sync.defaultPolicy.modelApiKeys, 'off')
-  assert.equal(body.credentials.sync.defaultPolicy.imBotCredentials, 'off')
-})
-
-test('target auto-sync switch gates automatic staging batches while manual sync still works', async t => {
+test('local apply records no longer lock later snapshot syncs', async t => {
   const fixture = await createSourceFixture(t)
   const receiverBaseUrl = await startReceiver(t, fixture)
   const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
   const manifest = await buildSourceManifest(fixture)
-  assert.equal(manifest.ready, true)
-
-  await assert.rejects(
-    () => syncToStaging({ currentManifest: manifest, client, automation: 'auto-sync' }),
-    error => {
-      assert.equal(error.code, 'target_auto_sync_disabled')
-      assert.match(error.message, /目标端已关闭自动同步/)
-      return true
-    },
-  )
-
-  await writeAutoSyncConfig(fixture.stateDir, { enabled: true })
-  const auto = await syncToStaging({ currentManifest: manifest, client, automation: 'auto-sync' })
-  assert.equal(auto.synced, true)
-
-  await writeAutoSyncConfig(fixture.stateDir, { enabled: false })
+  const first = await syncToStaging({ currentManifest: manifest, client, relationship: fixture.sender })
+  assert.equal(first.synced, true)
+  await writeFile(path.join(fixture.stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
+  await writeFile(path.join(fixture.stateDir, 'activation-apply-run.json'), '{}', 'utf8')
   await addIncrementalSourceChanges(fixture)
   const changed = await buildSourceManifest(fixture)
-  await assert.rejects(
-    () => syncToStaging({ currentManifest: changed, client, automation: 'auto-sync' }),
-    error => error.code === 'target_auto_sync_disabled',
-  )
-  const manual = await syncToStaging({ currentManifest: changed, client })
-  assert.equal(manual.synced, true)
-})
-
-test('target inbound staging sync rejects batches once a target write record exists', async t => {
-  const fixture = await createSourceFixture(t)
-  const receiverBaseUrl = await startReceiver(t, fixture)
-  const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
-  const manifest = await buildSourceManifest(fixture)
-  assert.equal(manifest.ready, true)
-  await mkdir(fixture.stateDir, { recursive: true })
-  await new RoleStateStore({ stateDir: fixture.stateDir, localRole: 'target' }).ensure()
-  await writeFile(path.join(fixture.stateDir, 'workspace-files-apply-run.json'), '{}', 'utf8')
-  await assert.rejects(
-    () => syncToStaging({ currentManifest: manifest, client }),
-    error => {
-      assert.equal(error.code, 'stage_locked')
-      assert.match(error.message, /更早阶段的改动已锁定/)
-      return true
-    },
-  )
+  const second = await syncToStaging({ currentManifest: changed, client, relationship: fixture.sender })
+  assert.equal(second.synced, true)
+  assert.equal(second.summary.sessions.addedFrames, 2)
 })

@@ -1,8 +1,8 @@
 {
   "name": "dsh-warm-standby",
-  "version": "0.2.13",
+  "version": "0.3.0",
   "private": true,
-  "description": "独立于 DSH 插件的双机暖备应用：局域网首次配对、加密增量同步、完整工作区镜像、受控激活与回切。",
+  "description": "独立于 DSH 插件的双节点暖备应用：对称主备、加密增量同步、单一活动控制面板与计划内切换。",
   "license": "MIT",
   "author": "dsh-warm-standby contributors",
   "type": "module",
@@ -17,7 +17,7 @@
     "dsh",
     "warm-standby",
     "disaster-recovery",
-    "failover",
+    "active-standby",
     "windows"
   ],
   "bin": {
@@ -44,9 +44,8 @@
   "homepage": "https://github.com/GoldenPants2011/dsh-warm-standby#readme",
   "scripts": {
     "setup": "node src/launcher.js",
-    "start": "node src/main.js",
+    "start": "node src/node-main.js",
     "cli": "node src/cli.js",
-    "test": "node --test",
-    "test:activation-e2e": "node --test tests/activation-link.test.mjs"
+    "test": "node --test"
   }
 }

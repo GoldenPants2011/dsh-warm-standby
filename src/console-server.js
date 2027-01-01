@@ -1,0 +1,1212 @@
+import { createReadStream } from 'node:fs'
+import { readFile, rename, stat, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { APP_INFO } from './app-info.js'
+import { getActivityLogger } from './activity-log.js'
+import {
+  createAutoSyncController,
+  AutoSyncError,
+  readAutoSyncWorkspaces,
+  sourceActivitySnapshot,
+} from './auto-sync.js'
+import { detectEnvironment } from './environment.js'
+import { createDshSessionActivityDetector } from './dsh-session-activity.js'
+import { LinkError } from './link-crypto.js'
+import { createLinkClientFromFile } from './link-client.js'
+import { buildInventoryManifest } from './manifest.js'
+import { createOperationTracker } from './operation-progress.js'
+import { probeTargetSystem } from './process-probe.js'
+import {
+  evaluateRelationshipPair,
+  isActiveNode,
+  planRelationshipReconciliation,
+  relationshipSummary,
+} from './relationship.js'
+import { syncToStaging } from './staging-sync.js'
+import { resolveStandbyPaths, describeStandbyPaths } from './standby-paths.js'
+import { scanWorkspaceFiles } from './workspace-files.js'
+import { ProfileSyncError, syncProfileToTarget } from './profile-sync.js'
+import {
+  buildWorkspaceFileManifest,
+  readWorkspaceFilesSelection,
+  syncWorkspaceFilesToTarget,
+  writeWorkspaceFilesSelection,
+  WorkspaceFilesSyncError,
+} from './workspace-files-sync.js'
+import { completePromotionOnSender, createPromotionIntent } from './relationship.js'
+
+const defaultPublicDir = fileURLToPath(new URL('../public/', import.meta.url))
+
+const STATIC_ROUTES = new Map([
+  ['/', 'index.html'],
+  ['/index.html', 'index.html'],
+  ['/console.js', 'console.js'],
+  ['/styles.css', 'styles.css'],
+])
+
+const CONTENT_TYPES = new Map([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+])
+
+const DEFAULT_ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]']
+const FINAL_SYNC_FILE = 'final-sync.json'
+const FINAL_SYNC_SCHEMA = 'dsh-warm-standby/final-sync@1'
+
+function normalizeHostname(hostHeader) {
+  try {
+    return new URL(`http://${hostHeader}`).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function applyCommonHeaders(response) {
+  response.setHeader('X-Content-Type-Options', 'nosniff')
+  response.setHeader('Referrer-Policy', 'no-referrer')
+  response.setHeader('Cache-Control', 'no-store')
+  response.setHeader('Content-Security-Policy', [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join('; '))
+}
+
+function sendJson(response, statusCode, body) {
+  const payload = Buffer.from(JSON.stringify(body))
+  response.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': payload.length,
+  })
+  response.end(payload)
+}
+
+function sendText(response, statusCode, text) {
+  const payload = Buffer.from(text, 'utf8')
+  response.writeHead(statusCode, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': payload.length,
+  })
+  response.end(payload)
+}
+
+function readRequestBody(request, limitBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    let tooLarge = false
+    request.on('data', chunk => {
+      total += chunk.length
+      if (total > limitBytes) {
+        tooLarge = true
+        chunks.length = 0
+        return
+      }
+      if (!tooLarge) chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (tooLarge) reject(Object.assign(new Error('请求体超过限制。'), { code: 'payload_too_large' }))
+      else resolve(Buffer.concat(chunks))
+    })
+    request.on('error', reject)
+  })
+}
+
+function sendFailure(response, statusCode, error) {
+  sendJson(response, statusCode, {
+    error: error?.code ?? 'internal_error',
+    message: error?.message ?? String(error),
+    ...(Array.isArray(error?.issues) ? { issues: error.issues } : {}),
+  })
+}
+
+async function readFinalSyncRecord(stateDir) {
+  try {
+    const parsed = JSON.parse((await readFile(path.join(path.resolve(stateDir), FINAL_SYNC_FILE), 'utf8')).replace(/^\uFEFF/, ''))
+    if (!parsed || parsed.schema !== FINAL_SYNC_SCHEMA) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+async function writeFinalSyncRecord(stateDir, record) {
+  const file = path.join(path.resolve(stateDir), FINAL_SYNC_FILE)
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
+  await rename(temporary, file)
+}
+
+export function createNodeConsole({
+  stateDir,
+  nodeId,
+  relationshipStore,
+  peerUrl,
+  linkKeyFile,
+  linkChunkBytes = null,
+  dshHome = null,
+  dshExecutable = null,
+  profile = null,
+  detectionOptions = {},
+  publicDir = defaultPublicDir,
+  allowedHosts = DEFAULT_ALLOWED_HOSTS,
+  systemProbe = null,
+  autoSync = false,
+  guard = null,
+} = {}) {
+  if (!stateDir) throw new Error('stateDir is required')
+  if (!nodeId) throw new Error('nodeId is required')
+  if (!relationshipStore) throw new Error('relationshipStore is required')
+  const allowed = new Set(allowedHosts.map(host => host.toLowerCase()))
+  const effectiveStateDir = path.resolve(stateDir)
+  const attachmentHashCache = new Map()
+  let manifestInFlight = null
+  let stagingSyncInFlight = null
+  let profileSyncInFlight = null
+  let workspaceSyncInFlight = null
+  let finalSyncInFlight = null
+  let handoverInFlight = false
+  const operations = createOperationTracker()
+  const standbyPaths = resolveStandbyPaths({ stateDir: effectiveStateDir, side: 'node' })
+  const activityLog = getActivityLogger({
+    stateDir: effectiveStateDir,
+    app: 'node',
+    logsDir: standbyPaths.effective.logsDir,
+  })
+  const effectiveDshHome = path.resolve(
+    dshHome ?? detectionOptions.dshHome ?? detectionOptions.env?.DSH_HOME ?? path.join(os.homedir(), '.dsh'),
+  )
+  const probe = systemProbe ?? probeTargetSystem
+  const peerBaseUrl = peerUrl ?? null
+  let peerCache = { status: null, checkedAt: null, error: null, checkedAtMs: 0 }
+  let peerRefreshInFlight = null
+
+  const effectiveDetection = {
+    ...detectionOptions,
+    dshHome: effectiveDshHome,
+    ...(profile ? { profile } : {}),
+    env: {
+      ...(detectionOptions.env ?? process.env),
+      ...(dshExecutable ? { DSH_NODE_EXECUTABLE: path.resolve(dshExecutable) } : {}),
+    },
+  }
+
+  const currentManifest = (onProgress = null) => {
+    if (!manifestInFlight) {
+      manifestInFlight = buildInventoryManifest({
+        ...effectiveDetection,
+        ...(typeof onProgress === 'function' ? { onProgress } : {}),
+        hashCache: attachmentHashCache,
+      }).finally(() => {
+        manifestInFlight = null
+      })
+    }
+    return manifestInFlight
+  }
+
+  const createPeerClient = async (options = {}) => {
+    if (!peerBaseUrl) throw new LinkError('peer_not_configured', '尚未配置对端接收端地址。')
+    return createLinkClientFromFile({
+      baseUrl: peerBaseUrl,
+      keyFile: linkKeyFile,
+      localNode: nodeId,
+      ...(Number.isInteger(linkChunkBytes) && linkChunkBytes > 0 ? { chunkBytes: linkChunkBytes } : {}),
+      ...options,
+    })
+  }
+
+  const isOperationInFlight = () => Boolean(
+    stagingSyncInFlight || profileSyncInFlight || workspaceSyncInFlight || finalSyncInFlight || handoverInFlight,
+  )
+
+  const probeLocalDsh = () => probe({ ...(dshExecutable ? { dshExecutable } : {}) })
+
+  async function requireLocalActive({ noHandover = false } = {}) {
+    let local
+    try {
+      local = await relationshipStore.ensure()
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { code: error.code ?? 'relationship_unavailable', statusCode: 409 })
+    }
+    if (!isActiveNode(local)) {
+      throw Object.assign(new Error('本机当前是待命节点；只有活动节点可以执行控制操作。'), { code: 'node_not_active', statusCode: 409 })
+    }
+    if (handoverInFlight || (noHandover && local.handover)) {
+      throw Object.assign(new Error('目前有进行中的计划内提升；请等待完成或先取消。'), { code: 'handover_in_progress', statusCode: 409 })
+    }
+    return local
+  }
+
+  async function requireDshStoppedLocal() {
+    let result
+    try {
+      result = await probeLocalDsh()
+    } catch (error) {
+      throw Object.assign(new Error(`无法确认本机 DSH 是否停止：${error.message}`), { code: 'process_probe_failed', statusCode: 409 })
+    }
+    if (!result || result.dshProcessCount !== 0) {
+      throw Object.assign(
+        new Error(result?.dshProcessCount > 0
+          ? `本机仍有 ${result.dshProcessCount} 个 DSH 进程；请先停止活动节点 DSH，再做最终同步或提升。`
+          : '无法确认本机 DSH 进程数为 0，拒绝最终同步或提升。'),
+        { code: 'active_dsh_running', statusCode: 409 },
+      )
+    }
+    return 0
+  }
+
+  async function reconcileFromPeer(peerRelationship) {
+    if (!peerRelationship) return null
+    const local = await relationshipStore.ensure()
+    const plan = planRelationshipReconciliation(local, peerRelationship)
+    if (plan.adopted) {
+      const written = await relationshipStore.write(plan.state)
+      await activityLog.action('relationship.adopt_promotion', '采用对端已提交的计划内提升结果', {
+        activeNodeId: written.activeNodeId,
+        epoch: written.epoch,
+      })
+      return { local: written, plan }
+    }
+    return { local: plan.state, plan }
+  }
+
+  async function refreshPeerStatus({ timeoutMs = 4000 } = {}) {
+    if (!peerBaseUrl) {
+      peerCache = { status: null, checkedAt: new Date().toISOString(), error: { code: 'peer_not_configured', message: '尚未配置对端接收端地址。' }, checkedAtMs: Date.now() }
+      return peerCache
+    }
+    if (peerRefreshInFlight) return peerRefreshInFlight
+    peerRefreshInFlight = (async () => {
+      try {
+        const local = await relationshipStore.ensure()
+        const client = await createPeerClient({ timeoutMs })
+        const status = await client.ping({ relationship: relationshipSummary(local) })
+        await reconcileFromPeer(status?.relationship ?? null)
+        peerCache = { status, checkedAt: new Date().toISOString(), error: null, checkedAtMs: Date.now() }
+        return peerCache
+      } catch (error) {
+        peerCache = {
+          ...peerCache,
+          checkedAt: new Date().toISOString(),
+          error: { code: error?.code ?? 'peer_unreachable', message: error?.message ?? String(error) },
+          checkedAtMs: Date.now(),
+        }
+        return peerCache
+      } finally {
+        peerRefreshInFlight = null
+      }
+    })()
+    return peerRefreshInFlight
+  }
+
+  async function readPeerStateFile() {
+    try {
+      const { readFile } = await import('node:fs/promises')
+      const parsed = JSON.parse((await readFile(path.join(effectiveStateDir, 'peer-state.json'), 'utf8')).replace(/^\uFEFF/, ''))
+      return parsed?.relationship ?? null
+    } catch {
+      return null
+    }
+  }
+
+  async function buildStatus() {
+    const local = await relationshipStore.ensure()
+    if (peerBaseUrl && Date.now() - peerCache.checkedAtMs > 2000) {
+      if (!peerCache.checkedAtMs) await refreshPeerStatus({ timeoutMs: 3000 })
+      else void refreshPeerStatus().catch(() => {})
+    }
+    const peerState = peerCache.status?.relationship ?? peerCache.status?.relationship ?? await readPeerStateFile()
+    const pair = peerState ? evaluateRelationshipPair(local, peerState) : null
+    const localActive = isActiveNode(local)
+    const handover = local.handover ?? null
+    const blockers = [...(pair?.blockers ?? [])]
+    if (peerCache.error && !peerCache.status) {
+      blockers.push({ code: 'peer_offline', message: `对端当前不可达：${peerCache.error.message}` })
+    }
+    if (handover) {
+      blockers.push({
+        code: 'handover_pending',
+        message: `提升目标 ${handover.toNodeId}（epoch ${handover.toEpoch}）进行中；请完成提升或取消。`,
+      })
+    }
+    let environment = null
+    try {
+      environment = await detectEnvironment(effectiveDetection)
+    } catch {}
+    return {
+      ok: true,
+      app: APP_INFO,
+      serverTime: new Date().toISOString(),
+      nodeId,
+      nodeLabel: nodeId === 'source' ? '节点 A' : '节点 B',
+      peerNodeId: nodeId === 'source' ? 'target' : 'source',
+      peerUrl: peerBaseUrl,
+      local: relationshipSummary(local),
+      localIsActive: localActive,
+      canControl: localActive && !handover && (!pair || pair.ok),
+      activeNodeId: local.activeNodeId,
+      epoch: local.epoch,
+      handover,
+      pair: pair
+        ? { ok: pair.ok, adopt: pair.adopt, blockers: pair.blockers }
+        : { ok: null, blockers: peerState ? [] : [{ code: 'peer_relationship_unknown', message: '尚未取得对端关系状态。' }] },
+      blockers,
+      peer: {
+        online: Boolean(peerCache.status),
+        relationship: peerState ? relationshipSummary(peerState) : null,
+        status: peerCache.status,
+        checkedAt: peerCache.checkedAt,
+        error: peerCache.error,
+      },
+      guard: guard?.getStatus ? guard.getStatus() : null,
+      finalSync: await readFinalSyncRecord(effectiveStateDir),
+      autoSync: autoSyncController.getStatus(),
+      localPaths: describeStandbyPaths(standbyPaths),
+      environment,
+      selection: await readWorkspaceFilesSelection(effectiveStateDir).catch(() => null),
+    }
+  }
+
+  async function sendPeerStatus() {
+    await refreshPeerStatus()
+    return peerCache.status
+  }
+
+  async function performStagingSync({ local, onProgress = null } = {}) {
+    const manifest = await currentManifest(patch => onProgress?.({ message: `生成活动节点清单：${patch?.message ?? '扫描中'}` }))
+    if (!manifest?.ready) {
+      throw Object.assign(
+        new Error(`当前活动节点清单尚未就绪：${manifest?.issues?.[0]?.message ?? '存在阻断项'}`),
+        { code: 'manifest_not_ready', statusCode: 409 },
+      )
+    }
+    const client = await createPeerClient()
+    const result = await syncToStaging({
+      currentManifest: manifest,
+      client,
+      relationship: relationshipSummary(local),
+      onProgress,
+    })
+    return { manifest, result }
+  }
+
+  async function performWorkspaceSync({ local, manifest = null, onProgress = null } = {}) {
+    const current = manifest ?? await currentManifest()
+    const selection = await readWorkspaceFilesSelection(effectiveStateDir)
+    const client = await createPeerClient()
+    const result = await syncWorkspaceFilesToTarget({
+      workspaces: Array.isArray(current?.workspace?.workspaces) ? current.workspace.workspaces : [],
+      selectedOptionals: selection?.selectedOptionals ?? [],
+      excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
+      client,
+      relationship: relationshipSummary(local),
+      onProgress,
+    })
+    return result
+  }
+
+  async function performProfileSync({ local, onProgress = null } = {}) {
+    const environment = await detectEnvironment(effectiveDetection)
+    const profileDir = environment?.dsh?.profileDir
+    if (typeof profileDir !== 'string' || !profileDir) {
+      throw Object.assign(new Error('活动节点 Profile 目录不可用，无法同步 Profile。'), { code: 'profile_dir_missing', statusCode: 409 })
+    }
+    const client = await createPeerClient()
+    return syncProfileToTarget({
+      profileDir,
+      client,
+      relationship: relationshipSummary(local),
+      onProgress,
+    })
+  }
+
+  async function performAutoSync({ parts = [], reason = 'idle' } = {}) {
+    const local = await requireLocalActive({ noHandover: true })
+    const operation = operations.start('auto-sync', {
+      label: reason === 'manual' ? '手动触发自动同步' : '自动同步到待命端快照',
+      message: '生成活动节点清单（会话/附件/工作区）',
+      unit: 'steps',
+      total: 5,
+    })
+    try {
+      const { manifest, result: stagingResult } = parts.includes('staging')
+        ? await performStagingSync({
+            local,
+            onProgress: patch => operation.update({
+              phase: 'staging',
+              message: `推送 DSH 快照：${patch?.message ?? '上传差异'}`,
+              ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+              ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+              ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+            }),
+          })
+        : { manifest: await currentManifest(patch => operation.update({ message: `生成清单：${patch?.message ?? '扫描中'}` })), result: null }
+      let workspaceInfo = null
+      if (parts.includes('workspaceFiles')) {
+        operation.update({ phase: 'workspace-files', message: '推送工作区文件增量到待命端快照' })
+        const result = await performWorkspaceSync({
+          local,
+          manifest,
+          onProgress: patch => operation.update({
+            phase: 'workspace-files',
+            message: `推送工作区文件：${patch?.message ?? '上传对象'}`,
+            ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+            ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+            ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+          }),
+        })
+        workspaceInfo = {
+          ok: true,
+          targetUpdatedAt: result.staged?.updatedAt ?? null,
+          files: result.files ?? 0,
+          uploadedObjects: result.uploadedObjects ?? 0,
+          uploadedBytes: result.uploadedBytes ?? 0,
+          reusedObjects: result.reusedObjects ?? 0,
+        }
+      }
+      const summary = {
+        reason,
+        sessions: manifest?.sessions?.count ?? null,
+        attachments: manifest?.attachments?.counts?.verifiedObjects ?? null,
+        workspaces: manifest?.workspace?.count ?? null,
+        staging: stagingResult
+          ? {
+              ok: true,
+              synced: stagingResult.synced === true,
+              unchanged: stagingResult.unchanged === true,
+              targetUpdatedAt: stagingResult.target?.updatedAt ?? null,
+              uploadedBytes: stagingResult.uploaded?.bytes ?? 0,
+              uploadedItems: stagingResult.uploaded?.count ?? 0,
+              sessions: stagingResult.target?.sessions?.count ?? manifest?.sessions?.count ?? null,
+            }
+          : null,
+        workspaceFiles: workspaceInfo,
+      }
+      operation.complete({
+        message: '同步完成，已写入待命端快照（未触碰活动数据）',
+        result: {
+          targetUpdatedAt: {
+            staging: summary.staging?.targetUpdatedAt ?? null,
+            workspaceFiles: workspaceInfo?.targetUpdatedAt ?? null,
+          },
+          sessions: summary.sessions,
+          attachments: summary.attachments,
+          workspaces: summary.workspaces,
+        },
+      })
+      return { parts: { staging: summary.staging, workspaceFiles: workspaceInfo }, summary }
+    } catch (error) {
+      operation.fail(error)
+      throw error
+    }
+  }
+
+  async function sendAutoSyncHeartbeat(payload) {
+    if (!peerBaseUrl) return null
+    const client = await createPeerClient({ timeoutMs: 6000 })
+    return client.reportNodeStatus(payload)
+  }
+
+  async function runFinalSync({ local, operation = null }) {
+    const { manifest, result: stagingResult } = await performStagingSync({
+      local,
+      onProgress: patch => operation?.update({
+        phase: 'staging',
+        message: `最终同步 DSH 快照：${patch?.message ?? '上传差异'}`,
+        ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+        ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+        ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+      }),
+    })
+    const workspaceResult = await performWorkspaceSync({
+      local,
+      manifest,
+      onProgress: patch => operation?.update({
+        phase: 'workspace-files',
+        message: `最终同步工作区快照：${patch?.message ?? '上传对象'}`,
+        ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+        ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+        ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+      }),
+    })
+    let profileResult = null
+    const environment = await detectEnvironment(effectiveDetection).catch(() => null)
+    const profileDir = environment?.dsh?.profileDir
+    if (typeof profileDir === 'string' && profileDir) {
+      const hasNodeModules = await stat(path.join(profileDir, 'node_modules'))
+        .then(info => info.isDirectory())
+        .catch(() => false)
+      if (hasNodeModules) profileResult = await performProfileSync({ local })
+    }
+    return {
+      manifest,
+      staging: {
+        synced: stagingResult.synced === true,
+        unchanged: stagingResult.unchanged === true,
+        targetUpdatedAt: stagingResult.target?.updatedAt ?? null,
+        uploadedBytes: stagingResult.uploaded?.bytes ?? 0,
+        sessions: stagingResult.target?.sessions?.count ?? manifest?.sessions?.count ?? null,
+      },
+      workspaceFiles: {
+        targetUpdatedAt: workspaceResult.staged?.updatedAt ?? null,
+        files: workspaceResult.files ?? 0,
+        uploadedObjects: workspaceResult.uploadedObjects ?? 0,
+        uploadedBytes: workspaceResult.uploadedBytes ?? 0,
+      },
+      profile: profileResult
+        ? { files: profileResult.files ?? 0, bytes: profileResult.bytes ?? 0, bundles: profileResult.staged?.profile?.bundles?.length ?? 0 }
+        : null,
+    }
+  }
+
+  const sendAutoSyncHeartbeatSafe = async payload => {
+    try {
+      return await sendAutoSyncHeartbeat(payload)
+    } catch {
+      return null
+    }
+  }
+
+  const dshSessionActivity = createDshSessionActivityDetector({ dshHome: effectiveDshHome })
+  const collectAutoSyncSnapshot = async () => {
+    const { workspaces } = await readAutoSyncWorkspaces(effectiveDshHome)
+    const selection = await readWorkspaceFilesSelection(effectiveStateDir)
+    const [snapshot, sessionActivity] = await Promise.all([
+      sourceActivitySnapshot({
+        dshHome: effectiveDshHome,
+        workspaces,
+        selectedOptionals: selection?.selectedOptionals ?? [],
+        excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
+      }),
+      dshSessionActivity.refresh().catch(error => ({
+        ok: false,
+        busy: true,
+        reason: 'session_activity_error',
+        sessions: 0,
+        activeTurns: 0,
+        runningJobs: 0,
+        activeTurnDetails: [],
+        runningJobDetails: [],
+        errors: [{ sessionId: null, message: error?.message ?? String(error) }],
+        generatedAt: new Date().toISOString(),
+      })),
+    ])
+    return { ...snapshot, sessionActivity }
+  }
+
+  const autoSyncController = createAutoSyncController({
+    stateDir: effectiveStateDir,
+    collectSnapshot: collectAutoSyncSnapshot,
+    getRole: () => relationshipStore.ensure(),
+    isConfigured: () => Boolean(peerBaseUrl),
+    isBusy: isOperationInFlight,
+    performSync: performAutoSync,
+    sendHeartbeat: sendAutoSyncHeartbeatSafe,
+    log: (event, message, details) => activityLog.action(event, message, details),
+  })
+
+  const server = http.createServer(async (request, response) => {
+    applyCommonHeaders(response)
+    try {
+      const hostname = normalizeHostname(request.headers.host ?? '')
+      if (!hostname || !allowed.has(hostname)) {
+        sendText(response, 403, '控制台只接受本机回环地址访问。\n')
+        return
+      }
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      const pathname = url.pathname
+      const method = request.method ?? 'GET'
+      if (method === 'HEAD') {
+        const fileName = STATIC_ROUTES.get(pathname)
+        if (fileName) {
+          const target = path.join(publicDir, fileName)
+          const info = await stat(target)
+          response.writeHead(200, {
+            'Content-Type': CONTENT_TYPES.get(path.extname(fileName)) ?? 'application/octet-stream',
+            'Content-Length': info.size,
+          })
+          response.end()
+          return
+        }
+      }
+      if (pathname === '/api/health') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        sendJson(response, 200, { status: 'ok', app: APP_INFO, nodeId, readOnly: false })
+        return
+      }
+      if (pathname === '/api/progress') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        sendJson(response, 200, { ok: true, operations: operations.list(), serverTime: new Date().toISOString() })
+        return
+      }
+      if (pathname === '/api/status' || pathname === '/api/staging/status') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        sendJson(response, 200, await buildStatus())
+        return
+      }
+      if (pathname === '/api/auto-sync') {
+        if (method === 'GET') {
+          sendJson(response, 200, autoSyncController.getStatus())
+          return
+        }
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'GET, POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const body = await readJsonBody(request, 16 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw Object.assign(new Error('自动同步配置请求需要 JSON 对象。'), { code: 'auto_sync_config_invalid', statusCode: 400 })
+        }
+        const patch = {}
+        for (const key of ['enabled', 'pollMs', 'quietMs']) {
+          if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key]
+        }
+        if (Object.keys(patch).length === 0) {
+          throw Object.assign(new Error('请求至少需要 enabled / pollMs / quietMs 中的一项。'), { code: 'auto_sync_config_empty', statusCode: 400 })
+        }
+        await requireLocalActive({ noHandover: true })
+        try {
+          sendJson(response, 200, await autoSyncController.configure(patch))
+        } catch (error) {
+          if (error instanceof AutoSyncError) throw Object.assign(error, { statusCode: 400 })
+          throw error
+        }
+        return
+      }
+      if (pathname === '/api/auto-sync/run') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        try {
+          sendJson(response, 200, await autoSyncController.runNow())
+        } catch (error) {
+          if (error instanceof AutoSyncError) throw Object.assign(error, { statusCode: 409 })
+          throw error
+        }
+        return
+      }
+      if (pathname === '/api/environment') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        void local
+        sendJson(response, 200, await detectEnvironment(effectiveDetection))
+        return
+      }
+      if (pathname === '/api/manifest') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        await requireLocalActive({ noHandover: true })
+        const operation = operations.start('manifest', { label: '生成活动节点清单', message: '扫描会话、附件与工作区', unit: 'steps', total: 4 })
+        try {
+          const manifest = await currentManifest(patch => operation.update(patch))
+          operation.complete({ message: manifest.ready ? '清单已就绪' : '清单存在阻断项' })
+          sendJson(response, 200, manifest)
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
+        return
+      }
+      if (pathname === '/api/staging/sync' || pathname === '/api/profile/sync') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        if (autoSyncController.isSyncing()) {
+          throw Object.assign(new Error('自动同步正在推送增量，请稍后再试。'), { code: 'auto_sync_in_progress', statusCode: 409 })
+        }
+        if (pathname === '/api/staging/sync') {
+          if (stagingSyncInFlight) throw Object.assign(new Error('DSH 快照同步正在进行。'), { code: 'staging_sync_busy', statusCode: 409 })
+          const operation = operations.start('staging-sync', { label: '推送 DSH 快照到待命端', message: '准备活动节点清单', unit: 'steps', total: 4 })
+          stagingSyncInFlight = performStagingSync({ local, onProgress: patch => operation.update(patch) })
+          try {
+            const { result } = await stagingSyncInFlight
+            operation.complete({
+              message: result.unchanged ? '待命端 DSH 快照已是最新' : '已推送 DSH 快照并通过待命端校验',
+              result: {
+                synced: result.synced === true,
+                unchanged: result.unchanged === true,
+                uploadedBytes: result.uploaded?.bytes ?? 0,
+                uploadedItems: result.uploaded?.count ?? 0,
+                targetUpdatedAt: result.target?.updatedAt ?? null,
+              },
+            })
+            await activityLog.action('staging.sync', result.unchanged ? '待命端 DSH 快照无需更新' : '同步 DSH 快照到待命端完成', {
+              synced: result.synced === true,
+              unchanged: result.unchanged === true,
+              uploadedBytes: result.uploaded?.bytes ?? 0,
+            })
+            sendJson(response, 200, { ok: true, result })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          } finally {
+            stagingSyncInFlight = null
+          }
+        } else {
+          if (profileSyncInFlight) throw Object.assign(new Error('Profile 同步正在进行。'), { code: 'profile_sync_busy', statusCode: 409 })
+          const operation = operations.start('profile-sync', { label: '推送 Profile 快照到待命端', message: '准备 Profile 清单', unit: 'bytes', total: null })
+          profileSyncInFlight = performProfileSync({ local, onProgress: patch => operation.update(patch) })
+          try {
+            const result = await profileSyncInFlight
+            operation.complete({ message: 'Profile 快照已推送到待命端', result: { files: result.files, bytes: result.bytes, bundles: result.staged?.profile?.bundles?.length ?? 0 } })
+            await activityLog.action('profile.sync', '同步 Profile 快照到待命端', {
+              files: result.files,
+              bytes: result.bytes,
+              bundleCount: result.staged?.profile?.bundles?.length ?? 0,
+            })
+            sendJson(response, 200, { ok: true, result })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          } finally {
+            profileSyncInFlight = null
+          }
+        }
+        return
+      }
+      if (pathname === '/api/workspace-files/plan' || pathname === '/api/workspace-files/sync') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        const body = await readJsonBody(request, 256 * 1024)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw Object.assign(new Error('工作区文件请求需要 JSON 对象。'), { code: 'invalid_workspace_request', statusCode: 400 })
+        }
+        const selectedOptionals = body.selectedOptionals ?? []
+        const excludedWorkspaceIds = body.excludedWorkspaceIds ?? []
+        if (!Array.isArray(selectedOptionals)
+          || selectedOptionals.some(item => typeof item !== 'string' || !item.includes('::'))
+          || !Array.isArray(excludedWorkspaceIds)
+          || excludedWorkspaceIds.some(item => typeof item !== 'string')) {
+          throw Object.assign(new Error('selectedOptionals 必须是 “工作区ID::目录” 字符串数组，excludedWorkspaceIds 必须是字符串数组。'), { code: 'invalid_workspace_request', statusCode: 400 })
+        }
+        const manifest = await currentManifest()
+        const workspaces = Array.isArray(manifest?.workspace?.workspaces) ? manifest.workspace.workspaces : []
+        await writeWorkspaceFilesSelection(effectiveStateDir, { selectedOptionals, excludedWorkspaceIds }).catch(() => {})
+        if (pathname === '/api/workspace-files/plan') {
+          const operation = operations.start('workspace-plan', { label: '盘点工作区文件', message: '读取活动节点清单与工作区登记', unit: 'steps', total: 4 })
+          try {
+            const plan = await scanWorkspaceFiles({
+              workspaces,
+              selectedOptionals,
+              excludedWorkspaceIds,
+              onProgress: patch => operation.update(patch),
+            })
+            operation.complete({ message: `盘点完成：${plan.totals.includedFiles} 个文件` })
+            sendJson(response, 200, { ok: true, plan })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          }
+        } else {
+          if (workspaceSyncInFlight) throw Object.assign(new Error('工作区文件同步正在进行。'), { code: 'workspace_sync_busy', statusCode: 409 })
+          const operation = operations.start('workspace-sync', { label: '推送工作区文件到待命端快照', message: '准备活动节点清单与工作区文件清单', unit: 'steps', total: 4 })
+          workspaceSyncInFlight = performWorkspaceSync({ local, manifest, onProgress: patch => operation.update(patch) })
+          try {
+            const result = await workspaceSyncInFlight
+            operation.complete({
+              message: '工作区文件快照已推送到待命端',
+              result: {
+                files: result.files,
+                totalBytes: result.totalBytes,
+                uploadedObjects: result.uploadedObjects,
+                uploadedBytes: result.uploadedBytes,
+                reusedObjects: result.reusedObjects,
+              },
+            })
+            await activityLog.action('workspace_files.sync', '同步工作区文件快照到待命端', {
+              files: result.files,
+              uploadedObjects: result.uploadedObjects,
+              uploadedBytes: result.uploadedBytes,
+            })
+            sendJson(response, 200, { ok: true, result })
+          } catch (error) {
+            operation.fail(error)
+            throw error
+          } finally {
+            workspaceSyncInFlight = null
+          }
+        }
+        return
+      }
+      if (pathname === '/api/standby/mapping') {
+        await requireLocalActive({ noHandover: true })
+        const client = await createPeerClient()
+        let payload
+        if (method === 'GET') {
+          payload = { relationship: relationshipSummary(await relationshipStore.ensure()) }
+        } else if (method === 'PUT' || method === 'POST') {
+          const body = await readJsonBody(request, 256 * 1024)
+          payload = { relationship: relationshipSummary(await relationshipStore.ensure()), mapping: body }
+        } else {
+          response.setHeader('Allow', 'GET, PUT')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const result = await client.standbyMapping(payload)
+        await refreshPeerStatus()
+        sendJson(response, 200, { ok: true, mapping: result.mapping })
+        return
+      }
+      if (pathname === '/api/standby/preview') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        await requireLocalActive({ noHandover: true })
+        const client = await createPeerClient()
+        const result = await client.standbyPreview({ relationship: relationshipSummary(await relationshipStore.ensure()) })
+        sendJson(response, 200, { ok: true, job: result.job ?? null })
+        return
+      }
+      if (pathname === '/api/standby/backup') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        await requireLocalActive({ noHandover: true })
+        const client = await createPeerClient()
+        const result = await client.standbyBackup({ relationship: relationshipSummary(await relationshipStore.ensure()) })
+        await activityLog.action('standby.backup', '请求待命端创建备份', { backupName: result.backup?.backupName ?? null })
+        sendJson(response, 200, { ok: true, backup: result.backup ?? null })
+        return
+      }
+      if (pathname === '/api/standby/refresh/workspace-files' || pathname === '/api/standby/refresh/dsh-data') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        const client = await createPeerClient()
+        const kind = pathname.endsWith('workspace-files') ? 'workspace-files' : 'dsh-data'
+        const operation = operations.start(`standby-refresh-${kind}`, {
+          label: kind === 'workspace-files' ? '刷新待命端工作区文件' : '刷新待命端 DSH 数据',
+          message: kind === 'workspace-files' ? '写入待命端映射目录并保留覆盖前备份' : '备份后写入待命端会话、附件与 workspace.json',
+          unit: 'steps',
+          total: null,
+        })
+        try {
+          const result = await client.standbyRefresh({ kind, relationship: relationshipSummary(local) })
+          operation.complete({ message: kind === 'workspace-files' ? '待命端工作区文件已刷新' : '待命端 DSH 数据已刷新', result: result.result ?? null })
+          await activityLog.action('standby.refresh', kind === 'workspace-files' ? '刷新待命端工作区文件' : '刷新待命端 DSH 数据', {
+            result: result.result ?? null,
+          })
+          await refreshPeerStatus()
+          sendJson(response, 200, { ok: true, result: result.result ?? null })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        }
+        return
+      }
+      if (pathname === '/api/standby/backups' || pathname === '/api/standby/backups/cleanup') {
+        await requireLocalActive({ noHandover: true })
+        const client = await createPeerClient()
+        const relationship = relationshipSummary(await relationshipStore.ensure())
+        if (method === 'GET' && pathname === '/api/standby/backups') {
+          const result = await client.standbyBackups({ relationship, action: 'inventory' })
+          sendJson(response, 200, { ok: true, ...result.inventory })
+          return
+        }
+        if (method !== 'POST') {
+          response.setHeader('Allow', pathname === '/api/standby/backups' ? 'GET' : 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const body = await readJsonBody(request, 256 * 1024)
+        if (!body || body.confirm !== true) {
+          throw Object.assign(new Error('清理待命端旧备份需要显式确认。'), { code: 'backup_cleanup_confirmation_required', statusCode: 409 })
+        }
+        const result = await client.standbyBackups({
+          relationship,
+          action: 'cleanup',
+          confirm: true,
+          targets: Array.isArray(body.targets) ? body.targets : [],
+          acknowledgeArchived: body.acknowledgeArchived === true,
+        })
+        await activityLog.action('standby.backup_cleanup', '清理待命端旧备份', { result: result.result ?? null })
+        sendJson(response, 200, { ok: true, result: result.result ?? null })
+        return
+      }
+      if (pathname === '/api/handover/final-sync') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        await requireDshStoppedLocal()
+        if (finalSyncInFlight) throw Object.assign(new Error('最终同步正在进行。'), { code: 'final_sync_busy', statusCode: 409 })
+        const operation = operations.start('final-sync', { label: '切换前最终同步', message: '活动节点 DSH 已停止，同步最后变化', unit: 'steps', total: 5 })
+        finalSyncInFlight = (async () => {
+          const before = await collectAutoSyncSnapshot()
+          const result = await runFinalSync({ local, operation })
+          const after = await collectAutoSyncSnapshot()
+          if (before.signature !== after.signature) {
+            throw Object.assign(
+              new Error('活动节点数据在最终同步期间仍在变化；请确认所有写入已停止后重新执行最终同步。'),
+              { code: 'final_sync_unstable', statusCode: 409 },
+            )
+          }
+          await writeFinalSyncRecord(effectiveStateDir, {
+            schema: FINAL_SYNC_SCHEMA,
+            nodeId,
+            activeNodeId: local.activeNodeId,
+            epoch: local.epoch,
+            signature: after.signature,
+            completedAt: new Date().toISOString(),
+          })
+          return { result, startedAt: new Date().toISOString() }
+        })()
+        try {
+          const result = await finalSyncInFlight
+          operation.complete({ message: '最终同步完成，可以刷新并提升待命端', result })
+          await activityLog.action('handover.final_sync', '完成切换前最终同步', result)
+          await refreshPeerStatus()
+          sendJson(response, 200, { ok: true, result })
+        } catch (error) {
+          operation.fail(error)
+          throw error
+        } finally {
+          finalSyncInFlight = null
+        }
+        return
+      }
+      if (pathname === '/api/handover/promote') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await requireLocalActive({ noHandover: true })
+        await requireDshStoppedLocal()
+        const finalSync = await readFinalSyncRecord(effectiveStateDir)
+        if (!finalSync
+          || finalSync.nodeId !== nodeId
+          || finalSync.activeNodeId !== local.activeNodeId
+          || finalSync.epoch !== local.epoch) {
+          throw Object.assign(
+            new Error('还没有与当前活动节点/代次匹配的最终同步；请先停止本机 DSH，执行最终同步，再刷新待命端并提升。'),
+            { code: 'final_sync_required', statusCode: 409 },
+          )
+        }
+        const currentSnapshot = await collectAutoSyncSnapshot()
+        if (currentSnapshot.signature !== finalSync.signature) {
+          throw Object.assign(
+            new Error('活动节点数据在最终同步后发生了变化；请重新执行最终同步、刷新待命端，然后再提升。'),
+            { code: 'final_sync_stale', statusCode: 409 },
+          )
+        }
+        const handoverOperation = operations.start('handover-promote', { label: '提升待命节点', message: '最终同步、发送提升意图并切换活动节点', unit: 'steps', total: 3 })
+        handoverInFlight = true
+        let intent = null
+        try {
+          handoverOperation.update({ message: '发送计划内提升并等待待命节点确认', completed: 2, total: 3, unit: 'steps' })
+          intent = createPromotionIntent(await relationshipStore.ensure())
+          await relationshipStore.write(intent)
+          const client = await createPeerClient({ timeoutMs: 30000 })
+          let peerResponse
+          try {
+            peerResponse = await client.promotionCommit({
+              relationship: relationshipSummary(intent),
+              promotion: intent.handover,
+            })
+          } catch (error) {
+            await refreshPeerStatus()
+            const peerAfter = peerCache.status?.relationship ?? null
+            if (peerAfter && peerAfter.activeNodeId === nodeId && peerAfter.epoch === intent.handover.toEpoch) {
+              const recovered = planRelationshipReconciliation(intent, peerAfter)
+              if (recovered.adopted) {
+                await relationshipStore.write(recovered.state)
+                await refreshPeerStatus()
+                handoverOperation.complete({ message: '提升已完成（通过状态对账恢复）' })
+                sendJson(response, 200, { ok: true, relationship: relationshipSummary(recovered.state), finalSync })
+                return
+              }
+            }
+            await relationshipStore.write({ ...intent, handover: null })
+            throw error
+          }
+          const peerRelationship = peerResponse.relationship ?? null
+          let completed
+          try {
+            completed = completePromotionOnSender(intent, peerRelationship)
+          } catch (error) {
+            const recovered = peerRelationship ? planRelationshipReconciliation(intent, peerRelationship) : null
+            if (recovered?.adopted) {
+              completed = recovered.state
+            } else {
+              throw error
+            }
+          }
+          await relationshipStore.write(completed)
+          handoverOperation.complete({
+            message: `已提升为节点 ${completed.activeNodeId === 'source' ? 'A' : 'B'}（epoch ${completed.epoch}）；请手动启动新活动节点 DSH`,
+            result: { activeNodeId: completed.activeNodeId, epoch: completed.epoch },
+          })
+          await activityLog.action('handover.promote', `完成计划内提升，活动节点为 ${completed.activeNodeId}`, {
+            activeNodeId: completed.activeNodeId,
+            epoch: completed.epoch,
+            finalSync,
+          })
+          await refreshPeerStatus()
+          sendJson(response, 200, { ok: true, relationship: relationshipSummary(completed), finalSync })
+        } catch (error) {
+          handoverOperation.fail(error)
+          throw error
+        } finally {
+          handoverInFlight = false
+        }
+        return
+      }
+      if (pathname === '/api/handover/cancel') {
+        if (method !== 'POST') {
+          response.setHeader('Allow', 'POST')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const local = await relationshipStore.ensure()
+        if (!local.handover) throw Object.assign(new Error('没有进行中的提升。'), { code: 'handover_not_pending', statusCode: 409 })
+        await refreshPeerStatus()
+        const peer = peerCache.status?.relationship ?? null
+        if (peer && peer.epoch > local.epoch) {
+          await reconcileFromPeer(peer)
+          throw Object.assign(new Error('对端已经完成提升，无法取消；本机已采用新的活动节点。'), { code: 'handover_already_committed', statusCode: 409 })
+        }
+        await relationshipStore.write({ ...local, handover: null, updatedAt: new Date().toISOString() })
+        sendJson(response, 200, { ok: true, relationship: relationshipSummary(await relationshipStore.ensure()) })
+        return
+      }
+      if (pathname === '/api/storage') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '配对后本机目录根路径固定；如需修改，请先解除配对后重新配置。\n')
+          return
+        }
+        sendJson(response, 200, { ok: true, restartRequired: false, ...describeStandbyPaths(standbyPaths) })
+        return
+      }
+      if (pathname === '/api/logs') {
+        if (method !== 'GET') {
+          response.setHeader('Allow', 'GET')
+          sendText(response, 405, '该接口不支持此请求方法。\n')
+          return
+        }
+        const rawLimit = Number(url.searchParams.get('limit') ?? 200)
+        const { entries, dropped } = await activityLog.readRecent(Number.isFinite(rawLimit) ? rawLimit : 200)
+        sendJson(response, 200, { ok: true, app: 'node', file: 'logs/activity.jsonl', dropped, entries })
+        return
+      }
+      if (pathname.startsWith('/api/')) {
+        sendJson(response, 404, { error: 'not_found' })
+        return
+      }
+      const fileName = STATIC_ROUTES.get(pathname)
+      if (fileName) {
+        const target = path.join(publicDir, fileName)
+        const info = await stat(target)
+        if (!info.isFile()) {
+          sendText(response, 404, '未找到文件。\n')
+          return
+        }
+        response.writeHead(200, {
+          'Content-Type': CONTENT_TYPES.get(path.extname(fileName)) ?? 'application/octet-stream',
+          'Content-Length': info.size,
+        })
+        createReadStream(target).pipe(response)
+        return
+      }
+      sendText(response, 404, '未找到页面。\n')
+    } catch (error) {
+      if (!response.headersSent) {
+        if (error instanceof LinkError || error?.statusCode || error?.code) {
+          sendFailure(response, error?.statusCode ?? 409, error)
+        } else {
+          console.error('[dsh-warm-standby] console request failed:', error?.message ?? error)
+          if (request.url?.startsWith('/api/')) sendJson(response, 500, { error: 'internal_error', message: '服务内部错误。' })
+          else sendText(response, 500, '服务内部错误。\n')
+        }
+      } else {
+        response.destroy()
+      }
+    }
+  })
+
+  async function readJsonBody(request, limitBytes) {
+    try {
+      const raw = await readRequestBody(request, limitBytes)
+      if (raw.length === 0) return {}
+      return JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+    } catch (error) {
+      if (error?.code === 'payload_too_large') throw Object.assign(error, { statusCode: 400 })
+      throw Object.assign(new Error('请求体不是有效 JSON。'), { code: 'invalid_json', statusCode: 400, cause: error })
+    }
+  }
+
+  let autoSyncClosed = false
+  const stopAutoSync = () => {
+    autoSyncClosed = true
+    autoSyncController.stop()
+  }
+  const originalClose = server.close.bind(server)
+  server.close = (...args) => {
+    stopAutoSync()
+    return originalClose(...args)
+  }
+  if (autoSync === true) server.once('listening', () => {
+    import('./auto-sync.js').then(({ readAutoSyncConfig }) => readAutoSyncConfig(effectiveStateDir))
+      .then(config => {
+        if (autoSyncClosed) return null
+        return autoSyncController.configure(config, { silent: true, persist: false })
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!autoSyncClosed) autoSyncController.start()
+      })
+  })
+  server.on('close', () => stopAutoSync())
+  server.autoSync = autoSyncController
+  server.refreshPeerStatus = refreshPeerStatus
+  return server
+}

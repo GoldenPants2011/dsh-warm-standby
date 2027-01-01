@@ -15,10 +15,10 @@
       <div class="hero-copy">
         <div class="eyebrow">DSH 独立暖备</div>
         <h1 id="page-title">首次配对</h1>
-        <p id="page-subtitle" class="hero-subtitle">同一局域网内，两端一起开始广播、分别确认，应用会自动建立加密连接并启动对应角色。长期连接密钥不会进入广播包。</p>
+        <p id="page-subtitle" class="hero-subtitle">同一局域网内，两端先各自配置本机缓存目录，再一起开始广播、分别确认，应用会建立加密连接并启动同一套节点程序。节点 A（源端机器）初始为 active，节点 B（目标机器）初始为 standby。</p>
       </div>
       <ol class="steps" aria-label="配对步骤">
-        <li><span>1</span>选择角色</li>
+        <li><span>1</span>配置本机目录与节点身份</li>
         <li><span>2</span>广播并选择对端</li>
         <li><span>3</span>核对验证码并确认</li>
         <li><span>4</span>启动进入引导</li>
@@ -31,8 +31,8 @@
     <section id="setup-view" class="panel" aria-labelledby="setup-title" hidden>
       <div class="panel-heading">
         <div>
-          <h2 id="setup-title">先选这台电脑的角色</h2>
-          <p class="muted">源端是正在使用 DSH 的电脑；目标端是用来接管的待命机。两端角色必须相反。</p>
+          <h2 id="setup-title">先配置本机目录与固定节点身份</h2>
+          <p class="muted">节点 A / 节点 B 是固定的机器身份，不随切换改变。两端先各自保存本机缓存、暂存与备份目录；配对后由当前 active 节点的面板查看和清理，根目录固定。当前 DSH 在节点 A 上，因此初始 active 为节点 A。</p>
         </div>
         <span class="tag">第 1 步</span>
       </div>
@@ -41,15 +41,15 @@
         <button type="button" id="role-source" class="role-card" aria-pressed="false">
           <span class="role-icon" aria-hidden="true">源</span>
           <span class="role-copy">
-            <strong>源端</strong>
-            <span>正在使用 DSH 的电脑。配对后在这里同步、预检与发起激活。</span>
+            <strong>节点 A（源端机器）</strong>
+            <span>当前承载 DSH 的电脑；初始为 active。之后可由节点 B 成为 active，节点 A 转为待命。</span>
           </span>
         </button>
         <button type="button" id="role-target" class="role-card" aria-pressed="false">
           <span class="role-icon" aria-hidden="true">标</span>
           <span class="role-copy">
-            <strong>目标端</strong>
-            <span>用来接管的待命机。DSH 保持停止，接收会话、工作区与 Profile 投影。</span>
+            <strong>节点 B（目标机器）</strong>
+            <span>初始为 standby，DSH 保持停止；它也运行同一套控制台与接收代理，切换后成为 active。</span>
           </span>
         </button>
       </div>
@@ -80,8 +80,13 @@
       </div>
 
       <div class="security-note">
-        <strong>安全提示</strong>
-        <p>广播只发出临时配对邀请和临时公钥，不包含长期连接密钥。两端核对同一个一次性验证码并分别确认后，应用才会在本机生成并保存连接密钥。</p>
+        <strong>本机缓存/暂存/备份目录（配对前配置）</strong>
+        <p>每台机器都要先确认这些根目录：日志、待命快照、暂存批次、工作区文件对象、Profile 暂存、预览与备份。配对后根目录固定，只能由 active 面板查看和清理；要移动根目录需要解除配对后重新配置。</p>
+        <div id="local-paths-fields" class="form-grid"></div>
+        <div class="form-actions">
+          <button type="button" id="btn-save-paths" class="btn btn-secondary">保存本机目录配置</button>
+          <span id="local-paths-status" class="muted"></span>
+        </div>
       </div>
 
       <div class="form-actions">

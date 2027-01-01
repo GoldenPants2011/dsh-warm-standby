@@ -7,7 +7,6 @@ import {
   cleanupTargetBackups,
   inspectTargetBackups,
 } from '../src/backup-inventory.js'
-import { createReceiverUiServer } from '../src/receiver-ui-server.js'
 import { createOperationTracker } from '../src/operation-progress.js'
 
 async function writeFileAt(file, bytes) {
@@ -213,79 +212,4 @@ test('backup cleanup deletes selected unreferenced entries and archived entries 
   const after = await inspectTargetBackups(fixture.stateDir)
   assert.equal(after.entries.some(entry => entry.name === 'dsh-current'), true)
   assert.equal(after.entries.some(entry => entry.name === 'dsh-unused'), false)
-})
-
-test('target backup API lists inventory and deletes only explicitly confirmed unreferenced backups', async t => {
-  const fixture = await createBackupFixture(t)
-  const progress = createOperationTracker()
-  const server = createReceiverUiServer({ stateDir: fixture.stateDir, linkPort: 43170, progress })
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
-  t.after(() => new Promise(resolve => server.close(() => resolve())))
-  const baseUrl = `http://127.0.0.1:${server.address().port}`
-
-  const listed = await fetch(`${baseUrl}/api/target/backups`)
-  assert.equal(listed.status, 200)
-  const inventory = await listed.json()
-  assert.equal(inventory.ok, true)
-  assert.equal(inventory.totals.entries, 11)
-
-  const noConfirm = await fetch(`${baseUrl}/api/target/backups/cleanup`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      targets: [{ kind: 'activation-backup', name: 'dsh-unused' }],
-    }),
-  })
-  assert.equal(noConfirm.status, 400)
-  assert.equal((await noConfirm.json()).error, 'backup_cleanup_confirmation_required')
-  await access(path.join(fixture.backups, 'dsh-unused'))
-
-  const current = await fetch(`${baseUrl}/api/target/backups/cleanup`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      confirm: true,
-      targets: [{ kind: 'activation-backup', name: 'dsh-current' }],
-    }),
-  })
-  assert.equal(current.status, 409)
-  assert.equal((await current.json()).error, 'backup_cleanup_current_reference')
-  await access(path.join(fixture.backups, 'dsh-current'))
-
-  const archivedNoAck = await fetch(`${baseUrl}/api/target/backups/cleanup`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      confirm: true,
-      targets: [{ kind: 'activation-backup', name: 'dsh-archived' }],
-    }),
-  })
-  assert.equal(archivedNoAck.status, 409)
-  assert.equal((await archivedNoAck.json()).error, 'backup_cleanup_archived_reference')
-  await access(path.join(fixture.backups, 'dsh-archived'))
-
-  const deleted = await fetch(`${baseUrl}/api/target/backups/cleanup`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      confirm: true,
-      targets: [{ kind: 'activation-backup', name: 'dsh-unused' }],
-    }),
-  })
-  assert.equal(deleted.status, 200)
-  const result = await deleted.json()
-  assert.equal(result.ok, true)
-  assert.equal(result.freedBytes, 50)
-  const progressPayload = await (await fetch(`${baseUrl}/api/target/progress`)).json()
-  const cleanup = progressPayload.operations.find(item => item.key === 'target-backup-cleanup')
-  assert.equal(cleanup.state, 'completed')
-  assert.equal(cleanup.result.deleted, 1)
-  assert.equal(cleanup.result.freedBytes, 50)
-  await assert.rejects(() => access(path.join(fixture.backups, 'dsh-unused')))
-  const after = await (await fetch(`${baseUrl}/api/target/backups`)).json()
-  assert.equal(after.entries.some(entry => entry.name === 'dsh-unused'), false)
-  assert.equal(after.entries.some(entry => entry.name === 'dsh-current'), true)
 })

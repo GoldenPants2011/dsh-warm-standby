@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { stat } from 'node:fs/promises'
 import { APP_INFO } from './app-info.js'
-import { probeTargetSystem } from './activation-preflight.js'
+import { probeTargetSystem } from './process-probe.js'
 import { backfillSessionProjectionCaches } from './session-projections.js'
 
 function printUsage() {

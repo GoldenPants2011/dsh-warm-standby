@@ -4,7 +4,6 @@ param(
   [string]$Desktop = [Environment]::GetFolderPath('Desktop'),
   [string]$StateDir = '',
   [switch]$StartMenu,
-  [switch]$IncludeRepairShortcut,
   [switch]$Force
 )
 
@@ -59,7 +58,7 @@ function Save-DshWarmStandbyShortcut {
   $shortcut.TargetPath = $NodePath
   $shortcut.Arguments = $ShortcutArguments
   $shortcut.WorkingDirectory = $repo
-  $shortcut.Description = 'DSH 独立暖备：首次配对或启动本机角色'
+  $shortcut.Description = 'DSH 独立暖备：首次配对或启动本机节点'
   $shortcut.IconLocation = "$NodePath,0"
   $shortcut.WindowStyle = 1
   $shortcut.Save()
@@ -71,15 +70,6 @@ if ((Test-Path -LiteralPath $desktopShortcut) -and -not $Force) {
 }
 Save-DshWarmStandbyShortcut -ShortcutPath $desktopShortcut -ShortcutArguments $arguments
 Write-Output "已创建桌面快捷方式：$desktopShortcut"
-
-if ($IncludeRepairShortcut) {
-  $repairShortcut = Join-Path $Desktop 'DSH 独立暖备（重新配对）.lnk'
-  if ((Test-Path -LiteralPath $repairShortcut) -and -not $Force) {
-    throw "桌面快捷方式已存在：$repairShortcut。如需覆盖，请加 -Force。"
-  }
-  Save-DshWarmStandbyShortcut -ShortcutPath $repairShortcut -ShortcutArguments "$arguments --pair-existing"
-  Write-Output "已创建历史终端重新配对快捷方式：$repairShortcut"
-}
 
 if ($StartMenu) {
   $programs = [Environment]::GetFolderPath('Programs')
@@ -93,14 +83,6 @@ if ($StartMenu) {
   }
   Save-DshWarmStandbyShortcut -ShortcutPath $startShortcut -ShortcutArguments $arguments
   Write-Output "已创建开始菜单快捷方式：$startShortcut"
-  if ($IncludeRepairShortcut) {
-    $repairStartShortcut = Join-Path $programs 'DSH 独立暖备（重新配对）.lnk'
-    if ((Test-Path -LiteralPath $repairStartShortcut) -and -not $Force) {
-      throw "开始菜单快捷方式已存在：$repairStartShortcut。如需覆盖，请加 -Force。"
-    }
-    Save-DshWarmStandbyShortcut -ShortcutPath $repairStartShortcut -ShortcutArguments "$arguments --pair-existing"
-    Write-Output "已创建开始菜单重新配对快捷方式：$repairStartShortcut"
-  }
 }
 
 Write-Output "Node.js：$NodePath"
@@ -108,5 +90,5 @@ Write-Output "启动器：$launcher"
 if (-not [string]::IsNullOrWhiteSpace($StateDir)) {
   Write-Output "状态目录：$resolvedState"
 }
-Write-Output '首次双击快捷方式会打开局域网配对向导；配对完成后会自动启动对应角色。'
-Write-Output '历史终端重新配对：使用 --pair-existing 入口，或在安装时加 -IncludeRepairShortcut 创建单独的“重新配对”快捷方式。'
+Write-Output '首次双击快捷方式会打开局域网配对向导（先配置本机目录）；配对完成后会自动启动本机节点。'
+Write-Output '已配对节点直接双击快捷方式启动控制台；已有关系不能直接重新配对，请停止两端 DSH 后使用全新状态目录或解除旧关系。'

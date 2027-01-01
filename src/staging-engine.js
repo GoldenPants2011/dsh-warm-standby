@@ -446,6 +446,7 @@ export class StagingReceiver {
       sessionRemovals,
       aliasesAdd,
       aliasesRemove,
+      relationship: payload.relationship ?? null,
     }
     await mkdir(path.join(batchDir, 'files'), { recursive: true })
     await writeFile(path.join(batchDir, 'batch.json'), JSON.stringify(batch), 'utf8')
@@ -717,6 +718,7 @@ export class StagingReceiver {
       schema: STAGING_STATE_SCHEMA,
       role: 'standby-target',
       updatedAt: new Date().toISOString(),
+      relationship: batch.relationship ?? null,
       source: {
         dshHome: sourceManifest.dsh.home,
         profile: sourceManifest.dsh.profile,

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile, copyFile } from 'node:fs/promises'
 import path from 'node:path'
-import { probeTargetSystem } from './activation-preflight.js'
+import { probeTargetSystem } from './process-probe.js'
 
 export const ACTIVATION_BACKUP_SCHEMA = 'dsh-warm-standby/activation-backup@1'
 export const ACTIVATION_BACKUP_RECORD_FILE = 'activation-backup.json'

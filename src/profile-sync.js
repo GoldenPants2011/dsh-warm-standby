@@ -304,7 +304,7 @@ export function compareStagedProfile(sourceProfile, stagedProfile, { excludedPlu
 }
 
 /** Send the safe profile projection to the target receiver's profile staging. */
-export async function syncProfileToTarget({ profileDir, client, sourceRole = null, onProgress = null }) {
+export async function syncProfileToTarget({ profileDir, client, relationship = null, onProgress = null }) {
   if (!client) throw new Error('client is required')
   onProgress?.({ phase: 'inventory', message: '盘点 Profile 插件文件' })
   const { inventory, entries } = await buildProfileSyncInventory({ profileDir })
@@ -312,7 +312,7 @@ export async function syncProfileToTarget({ profileDir, client, sourceRole = nul
   await client.profileBegin({
     syncId,
     inventory,
-    sourceRole,
+    relationship,
   })
   let bytes = 0
   let chunks = 0
@@ -444,7 +444,7 @@ export class ProfileStagingStore {
     return path.join(this.paths.uploads, syncId)
   }
 
-  async begin({ syncId, inventory, sourceRole = null }) {
+  async begin({ syncId, inventory, relationship = null }) {
     validateInventory(inventory)
     const excluded = new Set(PROFILE_SYNC_EXCLUDED_PLUGINS)
     for (const item of [...(inventory.bundles ?? []), ...(inventory.extraDependencies ?? [])]) {
@@ -466,7 +466,7 @@ export class ProfileStagingStore {
       protocol: LINK_PROTOCOL_VERSION,
       syncId,
       inventory,
-      sourceRole,
+      relationship,
       startedAt: new Date().toISOString(),
     }, null, 2), 'utf8')
     return { ok: true, syncId }
@@ -592,6 +592,7 @@ export class ProfileStagingStore {
     const state = {
       schema: PROFILE_STAGING_SCHEMA,
       updatedAt: new Date().toISOString(),
+      relationship: plan.relationship ?? null,
       bundleId,
       profile: {
         name: plan.inventory.profileName ?? null,
