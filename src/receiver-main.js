@@ -6,6 +6,8 @@ import { PathMappingStore } from './path-mapping.js'
 import { createReceiverServer } from './receiver-server.js'
 import { createReceiverUiServer } from './receiver-ui-server.js'
 import { createOperationTracker } from './operation-progress.js'
+import { createTargetStartupGuard } from './target-startup-guard.js'
+import { getActivityLogger } from './activity-log.js'
 import { RoleStateStore } from './role-state.js'
 import { resolveStandbyPaths } from './standby-paths.js'
 import { resolveStateDir } from './state.js'
@@ -129,6 +131,14 @@ try {
 }
 
 const operations = createOperationTracker()
+const activityLog = getActivityLogger({ stateDir, app: 'target', logsDir: standbyPaths.effective.logsDir })
+const startupGuard = createTargetStartupGuard({
+  stateDir,
+  stagingDir: standbyPaths.effective.stagingDir,
+  dshExecutable,
+  readRole: () => roleStore.ensure(),
+  log: (event, message, details) => activityLog.action(event, message, details),
+})
 const server = createReceiverServer({
   stateDir,
   stagingDir: standbyPaths.effective.stagingDir,
@@ -139,6 +149,7 @@ const server = createReceiverServer({
   dshExecutable,
   standbyPaths,
   progress: operations,
+  startupGuard,
 })
 let uiServer = null
 
@@ -152,6 +163,7 @@ function startTargetUi(linkPort) {
     dshHome,
     standbyPaths,
     progress: operations,
+    startupGuard,
   })
   uiServer.on('error', error => {
     if (error.code === 'EADDRINUSE') {
@@ -181,6 +193,7 @@ server.listen(port, host, () => {
   console.log(`监听地址：http://${shownHost}:${shownPort}`)
   console.log(`暂存目录：${effectiveStagingDir}`)
   console.log('仅写入暂存快照；不启动 DSH，不写活动 DSH 数据。按 Ctrl+C 结束。')
+  startupGuard.start()
   if (!uiDisabled) startTargetUi(shownPort)
 })
 
@@ -188,6 +201,7 @@ let stopping = false
 function shutdown() {
   if (stopping) return
   stopping = true
+  startupGuard.stop()
   let pending = 1
   const finish = () => {
     pending -= 1

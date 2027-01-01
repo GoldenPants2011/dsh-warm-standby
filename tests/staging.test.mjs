@@ -13,6 +13,7 @@ import { RoleStateStore } from '../src/role-state.js'
 import { readStagingState } from '../src/staging-engine.js'
 import { createStandbyServer } from '../src/server.js'
 import { syncToStaging } from '../src/staging-sync.js'
+import { writeAutoSyncConfig } from '../src/auto-sync.js'
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
 
@@ -442,4 +443,35 @@ test('source activation preflight queries the target role and reports blockers',
   assert.equal(body.credentials.sync.defaultPolicy.loginGrants, 'never')
   assert.equal(body.credentials.sync.defaultPolicy.modelApiKeys, 'off')
   assert.equal(body.credentials.sync.defaultPolicy.imBotCredentials, 'off')
+})
+
+test('target auto-sync switch gates automatic staging batches while manual sync still works', async t => {
+  const fixture = await createSourceFixture(t)
+  const receiverBaseUrl = await startReceiver(t, fixture)
+  const client = new LinkClient({ baseUrl: receiverBaseUrl, key: fixture.linkKey, chunkBytes: 64 })
+  const manifest = await buildSourceManifest(fixture)
+  assert.equal(manifest.ready, true)
+
+  await assert.rejects(
+    () => syncToStaging({ currentManifest: manifest, client, automation: 'auto-sync' }),
+    error => {
+      assert.equal(error.code, 'target_auto_sync_disabled')
+      assert.match(error.message, /目标端已关闭自动同步/)
+      return true
+    },
+  )
+
+  await writeAutoSyncConfig(fixture.stateDir, { enabled: true })
+  const auto = await syncToStaging({ currentManifest: manifest, client, automation: 'auto-sync' })
+  assert.equal(auto.synced, true)
+
+  await writeAutoSyncConfig(fixture.stateDir, { enabled: false })
+  await addIncrementalSourceChanges(fixture)
+  const changed = await buildSourceManifest(fixture)
+  await assert.rejects(
+    () => syncToStaging({ currentManifest: changed, client, automation: 'auto-sync' }),
+    error => error.code === 'target_auto_sync_disabled',
+  )
+  const manual = await syncToStaging({ currentManifest: changed, client })
+  assert.equal(manual.synced, true)
 })

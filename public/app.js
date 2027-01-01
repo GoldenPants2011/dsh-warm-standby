@@ -67,6 +67,13 @@ const state = {
   preflightLoading: false,
   preflightError: null,
   operations: [],
+  autoSync: null,
+  autoSyncError: null,
+  autoSyncDraft: null,
+  autoSyncSaving: false,
+  autoSyncActionError: null,
+  autoSyncRunBusy: false,
+  autoSyncRunError: null,
 }
 
 const collapsedCards = new Set()
@@ -692,6 +699,362 @@ async function detectDelta() {
     state.deltaLoading = false
     render()
   }
+}
+
+function autoSyncStateInfo(autoSync) {
+  if (!autoSync) return { label: '读取状态', tone: 'neutral' }
+  if (autoSync.state === 'disabled') return { label: '已关闭', tone: 'neutral' }
+  if (autoSync.state === 'paused') return { label: '已暂停', tone: 'warn' }
+  if (autoSync.state === 'waiting') return { label: autoSync.reason === 'quiet_window' ? '等待安静' : '等待中', tone: 'neutral' }
+  if (autoSync.state === 'syncing') return { label: '正在同步', tone: 'brand' }
+  if (autoSync.state === 'synced') return { label: '已同步', tone: 'success' }
+  if (autoSync.state === 'error') return { label: '失败', tone: 'error' }
+  return { label: autoSync.state ?? '未知', tone: 'neutral' }
+}
+
+function autoSyncDuration(ms) {
+  if (!Number.isFinite(ms)) return '—'
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} 秒`
+  return `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`
+}
+
+function autoSyncResultText(result) {
+  if (!result) return '—'
+  const parts = Array.isArray(result.parts) ? result.parts : []
+  const bits = []
+  if (parts.includes('staging')) bits.push('会话/附件/workspace.json 暂存')
+  if (parts.includes('workspaceFiles')) bits.push('工作区文件暂存')
+  if (parts.length === 0) bits.push('没有需要推送的变化')
+  const summary = result.summary ?? null
+  const counts = []
+  if (summary?.sessions != null) counts.push(`会话 ${summary.sessions}`)
+  if (summary?.workspaceFiles?.files != null) counts.push(`工作区文件 ${summary.workspaceFiles.files}`)
+  if (summary?.delta) {
+    counts.push(`相对基线：新增会话 ${summary.delta.sessions?.added ?? 0}、追加 ${summary.delta.sessions?.appended ?? 0}、新增附件对象 ${summary.delta.attachments?.addedObjects ?? 0}、工作区文件变更 ${summary.delta.workspaceChanged === true ? '有' : '无'}`)
+  }
+  return `${result.reason === 'manual' ? '手动触发' : '自动运行'} · ${bits.join(' + ')}${counts.length ? `（${counts.join('，')}）` : ''}`
+}
+
+function autoSyncAlert(className, icon, title, text) {
+  return h(
+    'div',
+    { className, role: className.includes('error') ? 'alert' : 'status' },
+    h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, icon),
+    h('div', { className: 'alert-body' }, h('strong', null, title), h('p', null, text)),
+  )
+}
+
+function autoSyncStatusNodes() {
+  const autoSync = state.autoSync
+  const info = autoSyncStateInfo(autoSync)
+  const nodes = []
+  const badges = h(
+    'div',
+    { className: 'tag-row manifest-meta' },
+    badge(info.label, info.tone),
+    ...(autoSync?.configured === false ? [badge('未配置目标端', 'warn')] : []),
+    ...(autoSync
+      ? [
+          tag(`源端开关：${autoSync.enabled ? '开启' : '关闭'}`, autoSync.enabled ? 'success' : 'neutral'),
+          tag(
+            `目标端开关：${autoSync.targetAutoSyncEnabled === true ? '开启' : autoSync.targetAutoSyncEnabled === false ? '关闭' : '未知'}`,
+            autoSync.targetAutoSyncEnabled === true ? 'success' : 'warn',
+          ),
+        ]
+      : []),
+  )
+  nodes.push(badges)
+  if (state.autoSyncError) {
+    nodes.push(autoSyncAlert('alert alert-warn', '!', '自动同步状态读取失败', state.autoSyncError))
+  }
+  if (state.autoSyncActionError) {
+    nodes.push(autoSyncAlert('alert alert-error', '!', '自动同步操作失败', state.autoSyncActionError))
+  }
+  if (autoSync) {
+    const tone = autoSync.state === 'error'
+      ? 'alert alert-error'
+      : autoSync.state === 'synced'
+        ? 'alert alert-success'
+        : 'alert alert-warn'
+    const icon = autoSync.state === 'error' ? '!' : autoSync.state === 'synced' ? '✓' : 'i'
+    if (autoSync.message) nodes.push(autoSyncAlert(tone, icon, info.label, autoSync.message))
+    const activity = autoSync.activity
+    const result = autoSync.lastResult
+    const guard = autoSync.targetGuard
+    nodes.push(h(
+      'div',
+      { className: 'kv-list' },
+      kv('当前结论', autoSync.message ?? '—'),
+      kv('最近变化', fmtTime(autoSync.lastChangeAt)),
+      kv('已安静', `${autoSyncDuration(autoSync.quietForMs)} / 窗口 ${autoSyncDuration(autoSync.quietMs)}`),
+      kv('上次尝试', fmtTime(autoSync.lastAttemptAt)),
+      kv('最近同步', fmtTime(autoSync.lastSyncAt)),
+      kv('上次结果', autoSyncResultText(result)),
+      kv(
+        '目标端 DSH 闸门',
+        guard
+          ? guard.state === 'dsh_running_ready'
+            ? '目标端 DSH 正在运行，源端排空与同步完成双重确认通过'
+            : guard.state === 'dsh_running_unsafe'
+              ? '目标端 DSH 正在运行，但源端排空/同步完成确认未通过'
+              : guard.state === 'dsh_stopped'
+                ? '目标端 DSH 已停止（等待启动）'
+                : guard.state === 'unknown'
+                  ? '目标端 DSH 进程状态未知'
+                  : '等待检测'
+          : '尚未取得目标端状态',
+      ),
+      kv(
+        '最近活动',
+        activity
+          ? `DSH ${activity.dshFiles} 个文件 · 工作区 ${activity.workspaces} 个工作区 / ${activity.workspaceFiles} 个文件${activity.ok ? '' : '（盘点存在问题）'}`
+          : '等待首次检测',
+      ),
+      ...(autoSync.lastError ? [kv('最近错误', autoSync.lastError.message)] : []),
+      ...(autoSync.heartbeat?.lastError ? [kv('状态心跳', `发送失败：${autoSync.heartbeat.lastError.message}`)] : []),
+      ...(guard?.state === 'dsh_running_unsafe'
+        ? [kv('目标端告警', (guard.blockers ?? []).map(item => item.message).join('；') || '安全确认未通过')]
+        : []),
+    ))
+  }
+  return nodes
+}
+
+function updateAutoSyncPanel() {
+  const host = document.querySelector('#auto-sync-status')
+  if (!host) return
+  host.replaceChildren(...autoSyncStatusNodes())
+}
+
+async function loadAutoSync() {
+  try {
+    const response = await fetch('/api/auto-sync', { cache: 'no-store' })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `读取自动同步状态失败（HTTP ${response.status}）。`)
+    }
+    state.autoSync = payload
+    state.autoSyncError = null
+    if (!state.autoSyncDraft) {
+      state.autoSyncDraft = {
+        pollSeconds: String((payload.pollMs ?? 3000) / 1000),
+        quietSeconds: String((payload.quietMs ?? 10000) / 1000),
+      }
+    }
+  } catch (error) {
+    state.autoSyncError = error?.message ?? String(error)
+  }
+  updateAutoSyncPanel()
+}
+
+function readAutoSyncDraft() {
+  const draft = state.autoSyncDraft ?? {}
+  const pollMs = Math.round(Number(draft.pollSeconds) * 1000)
+  const quietMs = Math.round(Number(draft.quietSeconds) * 1000)
+  if (!Number.isFinite(pollMs) || pollMs < 500 || pollMs > 60000) {
+    throw new Error('检测间隔必须在 0.5 到 60 秒之间。')
+  }
+  if (!Number.isFinite(quietMs) || quietMs < 1000 || quietMs > 600000) {
+    throw new Error('安静窗口必须在 1 到 600 秒之间。')
+  }
+  return { pollMs, quietMs }
+}
+
+async function toggleAutoSync() {
+  if (state.autoSyncSaving || !state.autoSync) return
+  state.autoSyncSaving = true
+  state.autoSyncActionError = null
+  render()
+  try {
+    const response = await fetch('/api/auto-sync', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: !state.autoSync.enabled }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `更新自动同步开关失败（HTTP ${response.status}）。`)
+    }
+    state.autoSync = payload
+  } catch (error) {
+    state.autoSyncActionError = error?.message ?? String(error)
+  } finally {
+    state.autoSyncSaving = false
+  }
+  await loadAutoSync()
+  render()
+}
+
+async function saveAutoSyncSettings() {
+  if (state.autoSyncSaving) return
+  let settings
+  try {
+    settings = readAutoSyncDraft()
+  } catch (error) {
+    state.autoSyncActionError = error?.message ?? String(error)
+    updateAutoSyncPanel()
+    return
+  }
+  state.autoSyncSaving = true
+  state.autoSyncActionError = null
+  render()
+  try {
+    const response = await fetch('/api/auto-sync', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(settings),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `保存自动同步设置失败（HTTP ${response.status}）。`)
+    }
+    state.autoSync = payload
+    state.autoSyncDraft = {
+      pollSeconds: String((payload.pollMs ?? settings.pollMs) / 1000),
+      quietSeconds: String((payload.quietMs ?? settings.quietMs) / 1000),
+    }
+  } catch (error) {
+    state.autoSyncActionError = error?.message ?? String(error)
+  } finally {
+    state.autoSyncSaving = false
+  }
+  await loadAutoSync()
+  render()
+}
+
+async function runAutoSyncNow() {
+  if (state.autoSyncRunBusy) return
+  state.autoSyncRunBusy = true
+  state.autoSyncRunError = null
+  state.autoSyncActionError = null
+  render()
+  try {
+    const response = await fetch('/api/auto-sync/run', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `立即同步失败（HTTP ${response.status}）。`)
+    }
+    state.autoSync = payload
+  } catch (error) {
+    state.autoSyncRunError = error?.message ?? String(error)
+    state.autoSyncActionError = state.autoSyncRunError
+  } finally {
+    state.autoSyncRunBusy = false
+  }
+  await loadAutoSync()
+  render()
+}
+
+function renderAutoSyncCard() {
+  const autoSync = state.autoSync
+  const badges = []
+  if (autoSync?.enabled) badges.push(badge('源端开启', 'success'))
+  else if (autoSync) badges.push(badge('源端关闭', 'neutral'))
+  else badges.push(badge('读取状态', 'neutral'))
+  const draft = state.autoSyncDraft ?? { pollSeconds: '3', quietSeconds: '10' }
+  const numberInput = (key, label, min, max) => {
+    const input = h('input', {
+      className: 'mapping-input',
+      type: 'number',
+      min: String(min),
+      max: String(max),
+      step: '1',
+      'aria-label': label,
+    })
+    input.value = String(draft[key] ?? '')
+    input.addEventListener('input', event => {
+      state.autoSyncDraft = { ...(state.autoSyncDraft ?? {}), [key]: event.target.value }
+    })
+    return input
+  }
+  const controls = h(
+    'div',
+    { className: 'manifest-actions' },
+    h(
+      'button',
+      {
+        className: 'btn btn-primary',
+        type: 'button',
+        onClick: toggleAutoSync,
+        disabled: state.autoSyncSaving || !autoSync,
+        title: '切换源端自动同步开关。只有源端与目标端都开启、且源端为活动写者时才会自动推送；只影响自动同步，不影响手动同步与激活流程。',
+      },
+      state.autoSyncSaving ? '保存中…' : (autoSync?.enabled ? '关闭源端自动同步' : '开启源端自动同步'),
+    ),
+    h(
+      'button',
+      {
+        className: 'btn',
+        type: 'button',
+        onClick: runAutoSyncNow,
+        disabled: state.autoSyncRunBusy || !autoSync,
+        title: '忽略安静窗口立即执行一次自动同步：生成清单、与基线比较并推送会话/附件/workspace.json 与工作区文件的增量到目标暂存；不写目标活动数据。',
+      },
+      state.autoSyncRunBusy ? '正在同步…' : '立即同步一次',
+    ),
+  )
+  const settings = h(
+    'div',
+    { className: 'manifest-actions' },
+    h('label', { className: 'muted small' }, '检测间隔（秒）'),
+    numberInput('pollSeconds', '自动同步检测间隔（秒）', 0.5, 60),
+    h('label', { className: 'muted small' }, '安静窗口（秒）'),
+    numberInput('quietSeconds', '自动同步安静窗口（秒）', 1, 600),
+    h(
+      'button',
+      {
+        className: 'btn',
+        type: 'button',
+        onClick: saveAutoSyncSettings,
+        disabled: state.autoSyncSaving || !autoSync,
+        title: '保存检测间隔与安静窗口。检测间隔范围 0.5–60 秒，安静窗口范围 1–600 秒；保存后立即生效。',
+      },
+      state.autoSyncSaving ? '保存中…' : '保存自动同步设置',
+    ),
+  )
+  return card(
+    {
+      stage: '03',
+      title: '自动同步（空闲时增量推送）',
+      badges,
+      note: '默认关闭。只有源端与目标端都开启、且源端为活动写者时才会自动检测。约每 3 秒只读检查 DSH 会话/附件/工作区注册与工作区文件的元数据；这些数据连续安静达到安静窗口、且没有其他同步或激活操作时，自动生成清单、与本地基线比较，并把会话/附件/workspace.json 与工作区文件增量推送到目标暂存。不写目标活动数据、不自动启动 DSH，也不同步 Profile 插件。',
+    },
+    h('div', { id: 'auto-sync-status' }, ...autoSyncStatusNodes()),
+    controls,
+    settings,
+    h(
+      'p',
+      { className: 'card-footnote' },
+      '判断依据是 DSH 数据与工作区文件是否安静；完全不写盘的等待中 Agent/后台任务无法被正面识别。源端为活动写者且两端开关都开启后，自动同步才会推送；这不是激活流程，不包含停源或所有权翻转。',
+    ),
+  )
 }
 
 function roleStateSignature(roleState) {
@@ -3317,6 +3680,7 @@ function render() {
     main.append(renderInventoryCard(data))
     main.append(renderIncrementalCard())
     main.append(renderStagingCard())
+    main.append(renderAutoSyncCard())
     main.append(renderWorkspaceFilesCard())
     main.append(renderActivationCard())
     main.append(renderExecutorCard())
@@ -3333,6 +3697,7 @@ function render() {
 }
 
 render()
+loadAutoSync()
 loadEnvironment()
 loadBaselineStatus()
 loadStagingStatus()
@@ -3343,3 +3708,6 @@ setInterval(() => {
   if (document.visibilityState === 'visible') loadProgress()
 }, 800)
 loadProgress()
+setInterval(() => {
+  if (document.visibilityState === 'visible') loadAutoSync()
+}, 3000)

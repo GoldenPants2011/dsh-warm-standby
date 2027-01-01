@@ -4,6 +4,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { APP_INFO } from './app-info.js'
+import { AutoSyncError, readAutoSyncConfig, writeAutoSyncConfig } from './auto-sync.js'
 import { getActivityLogger } from './activity-log.js'
 import {
   applyWorkspaceFilePlan,
@@ -189,6 +190,7 @@ export function createReceiverUiServer({
   dshHome = null,
   standbyPaths = null,
   progress = null,
+  startupGuard = null,
 } = {}) {
   if (!stateDir) throw new Error('stateDir is required')
   const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
@@ -254,6 +256,7 @@ export function createReceiverUiServer({
       const isWorkspaceApplyPlanApi = url.pathname === '/api/target/workspace-files/plan'
       const isWorkspaceApplyApi = url.pathname === '/api/target/workspace-files/apply'
       const isActivationApplyApi = url.pathname === '/api/target/activation/apply'
+      const isAutoSyncApi = url.pathname === '/api/target/auto-sync'
       const methodAllowed = method === 'GET'
         || (isMappingApi && method === 'PUT')
         || (isPreviewApi && method === 'POST')
@@ -263,8 +266,15 @@ export function createReceiverUiServer({
         || (isWorkspaceApplyPlanApi && method === 'POST')
         || (isWorkspaceApplyApi && method === 'POST')
         || (isActivationApplyApi && method === 'POST')
+        || (isAutoSyncApi && method === 'POST')
       if (!methodAllowed) {
-        response.setHeader('Allow', isMappingApi ? 'GET, PUT' : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isActivationApplyApi) ? 'POST' : 'GET')
+        response.setHeader('Allow', isMappingApi
+          ? 'GET, PUT'
+          : isAutoSyncApi
+            ? 'GET, POST'
+            : (isPreviewApi || isProfileInstallApi || isActivationBackupApi || isStorageApi || isWorkspaceApplyPlanApi || isWorkspaceApplyApi || isActivationApplyApi)
+              ? 'POST'
+              : 'GET')
         sendJson(response, 405, {
           error: 'method_not_allowed',
           message: isMappingApi
@@ -283,6 +293,8 @@ export function createReceiverUiServer({
                         ? '应用工作区文件接口只支持 POST。'
                         : isActivationApplyApi
                           ? '应用目标 DSH 数据接口只支持 POST。'
+                          : isAutoSyncApi
+                            ? '目标端自动同步开关接口只支持 GET 与 POST。'
               : '目标端界面状态为只读视图。',
         })
         return
@@ -294,6 +306,52 @@ export function createReceiverUiServer({
           operations: typeof progress?.list === 'function' ? progress.list() : [],
           serverTime: new Date().toISOString(),
         })
+        return
+      }
+      if (isAutoSyncApi) {
+        if (method === 'GET') {
+          const config = await readAutoSyncConfig(stateDir)
+          sendJson(response, 200, { ok: true, enabled: config.enabled, pollMs: config.pollMs, quietMs: config.quietMs })
+          return
+        }
+        const contentType = String(request.headers['content-type'] ?? '').toLowerCase()
+        if (!contentType.includes('application/json')) {
+          sendJson(response, 415, {
+            error: 'unsupported_media_type',
+            message: '目标端自动同步开关需要 application/json。',
+          })
+          return
+        }
+        let body
+        try {
+          const raw = await readRequestBody(request, 16 * 1024)
+          body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+        } catch {
+          sendJson(response, 400, { error: 'invalid_json', message: '目标端自动同步开关请求不是有效 JSON。' })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') {
+          sendJson(response, 400, {
+            error: 'auto_sync_config_invalid',
+            message: '目标端自动同步开关请求需要布尔字段 enabled。',
+          })
+          return
+        }
+        try {
+          const config = await writeAutoSyncConfig(stateDir, { enabled: body.enabled })
+          await activityLog.action(
+            'auto_sync.target_switch',
+            config.enabled ? '开启目标端自动同步开关' : '关闭目标端自动同步开关',
+            { enabled: config.enabled },
+          )
+          sendJson(response, 200, { ok: true, enabled: config.enabled })
+        } catch (error) {
+          if (error instanceof AutoSyncError) {
+            sendJson(response, 400, { error: error.code, message: error.message })
+            return
+          }
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/target/status') {
@@ -317,6 +375,21 @@ export function createReceiverUiServer({
           }
         }
         const payload = targetStatusPayload(receiver, state, linkPort, roleState, pathMapping)
+        payload.startupGuard = typeof startupGuard?.getStatus === 'function' ? startupGuard.getStatus() : null
+        try {
+          const targetAutoSync = await readAutoSyncConfig(stateDir)
+          const sourceHeartbeat = typeof startupGuard?.getHeartbeat === 'function' ? startupGuard.getHeartbeat() : null
+          payload.autoSync = {
+            enabled: targetAutoSync.enabled === true,
+            sourceEnabled: sourceHeartbeat
+              ? sourceHeartbeat.autoSync?.enabled === true
+              : null,
+            pollMs: targetAutoSync.pollMs,
+            quietMs: targetAutoSync.quietMs,
+          }
+        } catch {
+          payload.autoSync = { enabled: false, sourceEnabled: null }
+        }
         const alignment = await sessionPreview.getStatus({ stagingState: state, mappingView: pathMapping })
         payload.sessionAlignment = alignment.plan
         payload.sessionPreview = {

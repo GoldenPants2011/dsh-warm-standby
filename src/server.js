@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { APP_INFO } from './app-info.js'
@@ -15,6 +16,13 @@ import {
   runSourceActivation,
 } from './activation-run.js'
 import { getActivityLogger } from './activity-log.js'
+import {
+  AutoSyncError,
+  createAutoSyncController,
+  readAutoSyncConfig,
+  readAutoSyncWorkspaces,
+  sourceActivitySnapshot,
+} from './auto-sync.js'
 import { createOperationTracker } from './operation-progress.js'
 import { assessCredentialSync, inspectCredentials } from './credentials.js'
 import { detectEnvironment } from './environment.js'
@@ -141,6 +149,7 @@ export function createStandbyServer({
   linkKeyFile = null,
   linkChunkBytes = null,
   systemProbe = null,
+  autoSync = false,
 } = {}) {
   const allowed = new Set(allowedHosts.map(host => host.toLowerCase()))
   const attachmentHashCache = new Map()
@@ -150,6 +159,10 @@ export function createStandbyServer({
     homeDir: detectionOptions.homeDir,
   })
   const peerEnv = detectionOptions.env ?? process.env
+  const autoSyncHomeDir = detectionOptions.homeDir ?? os.homedir()
+  const autoSyncDshHome = path.resolve(
+    detectionOptions.dshHome ?? peerEnv.DSH_HOME ?? path.join(autoSyncHomeDir, '.dsh'),
+  )
   const effectivePeerUrl = peerUrl ?? peerEnv.DSH_STANDBY_PEER_URL ?? null
   const effectiveLinkKeyFile = linkKeyFile
     ?? peerEnv.DSH_STANDBY_LINK_KEY_FILE
@@ -236,10 +249,178 @@ export function createStandbyServer({
     }
   }
 
-  const createPeerClient = async config => createLinkClientFromFile({
+  const createPeerClient = async (config, options = {}) => createLinkClientFromFile({
     baseUrl: config.peerUrl,
     keyFile: config.keyFile,
     ...(Number.isInteger(linkChunkBytes) && linkChunkBytes > 0 ? { chunkBytes: linkChunkBytes } : {}),
+    ...options,
+  })
+
+  const isSourceOperationInFlight = () => Boolean(
+    stagingSyncInFlight || profileSyncInFlight || workspaceFilesSyncInFlight
+    || activationPrepareInFlight || activationRunInFlight,
+  )
+
+  const performAutoSync = async ({ parts = [], reason = 'idle' } = {}) => {
+    const config = peerConfig()
+    if (!config.configured) {
+      throw new AutoSyncError('staging_not_configured', '尚未配置目标接收端或连接密钥。')
+    }
+    const localRole = await roleStore.ensure()
+    if (localRole.state !== 'active' || localRole.owner !== 'source') {
+      throw new AutoSyncError('role_state_not_active', '本机当前不是活动写者（已写栅栏），不能同步到目标暂存。')
+    }
+    const sourceRole = roleStateSummary(localRole)
+    const operation = operations.start('auto-sync', {
+      label: reason === 'manual' ? '手动触发自动同步' : '自动同步增量到目标暂存',
+      message: '生成源端清单（会话/附件/工作区）',
+      unit: 'steps',
+      total: 5,
+    })
+    try {
+      const manifest = await currentManifest(patch => operation.update({
+        message: `生成源端清单：${patch?.message ?? '扫描中'}`,
+      }))
+      if (!manifest?.ready) {
+        throw new AutoSyncError(
+          'source_manifest_not_ready',
+          `当前源端清单尚未就绪：${manifest?.issues?.[0]?.message ?? '存在阻断项'}`,
+        )
+      }
+      let deltaSummary = null
+      const baseline = await readBaseline(effectiveStateDir).catch(() => null)
+      if (baseline?.manifest) {
+        operation.update({ phase: 'delta', message: '与本地基线比较（只读）', completed: 2, total: 5, unit: 'steps' })
+        const diff = await compareManifestToBaseline({ current: manifest, baseline }).catch(() => null)
+        if (diff?.summary) deltaSummary = diff.summary
+      }
+      const client = await createPeerClient(config)
+      const resultParts = {}
+      let stagingInfo = null
+      if (parts.includes('staging')) {
+        operation.update({
+          phase: 'staging',
+          message: '推送会话、附件与 workspace.json 增量到目标暂存',
+          completed: 3,
+          total: 5,
+          unit: 'steps',
+        })
+        const result = await syncToStaging({
+          currentManifest: manifest,
+          client,
+          sourceRole,
+          automation: 'auto-sync',
+          onProgress: patch => operation.update({
+            phase: 'staging',
+            message: `推送暂存：${patch?.message ?? '上传差异'}`,
+            ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+            ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+            ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+          }),
+        })
+        stagingInfo = {
+          ok: true,
+          synced: result.synced === true,
+          unchanged: result.unchanged === true,
+          targetUpdatedAt: result.target?.updatedAt ?? null,
+          uploadedBytes: result.uploaded?.bytes ?? 0,
+          uploadedChunks: result.uploaded?.chunks ?? 0,
+          uploadedItems: result.uploaded?.count ?? 0,
+          sessions: result.target?.sessions?.count ?? manifest.sessions?.count ?? null,
+          attachments: result.target?.attachments?.counts?.verifiedObjects ?? null,
+        }
+        resultParts.staging = stagingInfo
+      }
+      let workspaceInfo = null
+      if (parts.includes('workspaceFiles')) {
+        operation.update({
+          phase: 'workspace-files',
+          message: '推送工作区文件增量到目标暂存',
+          completed: 4,
+          total: 5,
+          unit: 'steps',
+        })
+        const selection = await readWorkspaceFilesSelection(effectiveStateDir)
+        const result = await syncWorkspaceFilesToTarget({
+          workspaces: Array.isArray(manifest.workspace?.workspaces) ? manifest.workspace.workspaces : [],
+          selectedOptionals: selection?.selectedOptionals ?? [],
+          excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
+          client,
+          sourceRole,
+          automation: 'auto-sync',
+          onProgress: patch => operation.update({
+            phase: 'workspace-files',
+            message: `推送工作区文件：${patch?.message ?? '上传对象'}`,
+            ...(Number.isFinite(patch?.completed) ? { completed: patch.completed } : {}),
+            ...(Number.isFinite(patch?.total) ? { total: patch.total } : {}),
+            ...(typeof patch?.unit === 'string' ? { unit: patch.unit } : {}),
+          }),
+        })
+        workspaceInfo = {
+          ok: true,
+          targetUpdatedAt: result.staged?.updatedAt ?? null,
+          files: result.files ?? 0,
+          uploadedObjects: result.uploadedObjects ?? 0,
+          uploadedBytes: result.uploadedBytes ?? 0,
+          reusedObjects: result.reusedObjects ?? 0,
+        }
+        resultParts.workspaceFiles = workspaceInfo
+      }
+      operation.update({ phase: 'finish', message: '自动同步完成，已进入目标暂存', completed: 5, total: 5, unit: 'steps' })
+      const summary = {
+        reason,
+        sessions: manifest.sessions?.count ?? null,
+        completeFrames: manifest.sessions?.totalFrames ?? null,
+        attachments: manifest.attachments?.counts?.verifiedObjects ?? null,
+        workspaces: manifest.workspace?.count ?? null,
+        delta: deltaSummary,
+        staging: stagingInfo,
+        workspaceFiles: workspaceInfo,
+      }
+      operation.complete({
+        message: '自动同步完成（仅写入目标暂存，未触碰活动目标）',
+        result: {
+          targetUpdatedAt: {
+            staging: stagingInfo?.targetUpdatedAt ?? null,
+            workspaceFiles: workspaceInfo?.targetUpdatedAt ?? null,
+          },
+          sessions: summary.sessions,
+          attachments: summary.attachments,
+          workspaces: summary.workspaces,
+        },
+      })
+      return { parts: resultParts, summary, delta: deltaSummary }
+    } catch (error) {
+      operation.fail(error)
+      throw error
+    }
+  }
+
+  const sendAutoSyncHeartbeat = async payload => {
+    const config = peerConfig()
+    if (!config.configured) return null
+    const client = await createPeerClient(config, { timeoutMs: 6000 })
+    return client.reportSourceStatus(payload)
+  }
+
+  const autoSyncController = createAutoSyncController({
+    stateDir: effectiveStateDir,
+    collectSnapshot: async () => {
+      const { workspaces } = await readAutoSyncWorkspaces(autoSyncDshHome)
+      const selection = await readWorkspaceFilesSelection(effectiveStateDir)
+      return sourceActivitySnapshot({
+        dshHome: autoSyncDshHome,
+        workspaces,
+        selectedOptionals: selection?.selectedOptionals ?? [],
+        excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
+      })
+    },
+    getRole: () => roleStore.ensure(),
+    isConfigured: () => peerConfig().configured === true,
+    isBusy: isSourceOperationInFlight,
+    performSync: performAutoSync,
+    sendHeartbeat: sendAutoSyncHeartbeat,
+    log: (event, message, details) => activityLog.action(event, message, details),
   })
 
   const server = http.createServer(async (request, response) => {
@@ -262,22 +443,27 @@ export function createStandbyServer({
       const isActivationClaimRoute = url.pathname === '/api/activation/claim'
       const isActivationExecuteRoute = url.pathname === '/api/activation/execute'
       const isActivationReleaseFenceRoute = url.pathname === '/api/activation/release-fence'
+      const isAutoSyncRoute = url.pathname === '/api/auto-sync'
+      const isAutoSyncRunRoute = url.pathname === '/api/auto-sync/run'
       const method = request.method ?? 'GET'
       const isPostOnlyRoute = isStagingSyncRoute || isProfileSyncRoute || isWorkspacePlanRoute
         || isWorkspaceSyncRoute || isActivationPrepareRoute || isActivationFenceRoute
         || isActivationClaimRoute || isActivationExecuteRoute || isActivationReleaseFenceRoute
-      const methodAllowed = (method === 'GET' && !isPostOnlyRoute)
+      const methodAllowed = (method === 'GET' && !isPostOnlyRoute && !isAutoSyncRunRoute)
         || (isBaselineRoute && (method === 'POST' || method === 'DELETE'))
         || (isPostOnlyRoute && method === 'POST')
         || (isStorageRoute && method === 'POST')
+        || ((isAutoSyncRoute || isAutoSyncRunRoute) && method === 'POST')
       if (!methodAllowed) {
         response.setHeader('Allow', isBaselineRoute
           ? 'GET, POST, DELETE'
           : isStorageRoute
             ? 'GET, POST'
-            : isPostOnlyRoute
-              ? 'POST'
-              : 'GET')
+            : isAutoSyncRoute
+              ? 'GET, POST'
+              : (isPostOnlyRoute || isAutoSyncRunRoute)
+                ? 'POST'
+                : 'GET')
         sendText(response, 405, '该接口不支持此请求方法。\n')
         return
       }
@@ -291,6 +477,67 @@ export function createStandbyServer({
       }
       if (url.pathname === '/api/progress') {
         sendJson(response, 200, { ok: true, operations: operations.list(), serverTime: new Date().toISOString() })
+        return
+      }
+      if (isAutoSyncRoute) {
+        if (method === 'GET') {
+          sendJson(response, 200, autoSyncController.getStatus())
+          return
+        }
+        const contentType = String(request.headers['content-type'] ?? '').toLowerCase()
+        if (!contentType.includes('application/json')) {
+          sendJson(response, 415, {
+            error: 'unsupported_media_type',
+            message: '自动同步配置需要 application/json。',
+          })
+          return
+        }
+        let body
+        try {
+          const raw = await readRequestBody(request, 16 * 1024)
+          body = raw.length === 0 ? {} : JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''))
+        } catch {
+          sendJson(response, 400, { error: 'invalid_json', message: '自动同步配置请求不是有效 JSON。' })
+          return
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(response, 400, { error: 'auto_sync_config_invalid', message: '自动同步配置请求需要 JSON 对象。' })
+          return
+        }
+        const patch = {}
+        for (const key of ['enabled', 'pollMs', 'quietMs']) {
+          if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key]
+        }
+        if (Object.keys(patch).length === 0) {
+          sendJson(response, 400, {
+            error: 'auto_sync_config_empty',
+            message: '请求至少需要 enabled / pollMs / quietMs 中的一项。',
+          })
+          return
+        }
+        try {
+          const status = await autoSyncController.configure(patch)
+          sendJson(response, 200, status)
+        } catch (error) {
+          if (error instanceof AutoSyncError) {
+            sendJson(response, 400, { error: error.code, message: error.message })
+            return
+          }
+          throw error
+        }
+        return
+      }
+      if (isAutoSyncRunRoute) {
+        try {
+          const status = await autoSyncController.runNow()
+          sendJson(response, 200, status)
+        } catch (error) {
+          if (error instanceof AutoSyncError) {
+            sendJson(response, 409, { error: error.code, message: error.message })
+            return
+          }
+          throw error
+        }
         return
       }
       if (url.pathname === '/api/environment') {
@@ -529,6 +776,13 @@ export function createStandbyServer({
           sendJson(response, 409, {
             error: 'role_state_not_active',
             message: '本机当前不是活动写者（已写栅栏），不能发起同步到目标暂存。',
+          })
+          return
+        }
+        if (autoSyncController.isSyncing()) {
+          sendJson(response, 409, {
+            error: 'auto_sync_in_progress',
+            message: '自动同步正在推送增量，请稍后再试。',
           })
           return
         }
@@ -798,6 +1052,13 @@ export function createStandbyServer({
           })
           return
         }
+        if (autoSyncController.isSyncing()) {
+          sendJson(response, 409, {
+            error: 'auto_sync_in_progress',
+            message: '自动同步正在推送增量，请稍后再试。',
+          })
+          return
+        }
         const operation = operations.start('workspace-sync', {
           label: '推送业务工作区文件到目标暂存',
           message: '准备源端清单与工作区文件清单',
@@ -895,6 +1156,13 @@ export function createStandbyServer({
           sendJson(response, 409, {
             error: 'activation_run_in_progress',
             message: '已有激活器正在运行，请等待其完成。',
+          })
+          return
+        }
+        if (autoSyncController.isSyncing()) {
+          sendJson(response, 409, {
+            error: 'auto_sync_in_progress',
+            message: '自动同步正在推送增量，请稍后再执行激活器。',
           })
           return
         }
@@ -1139,6 +1407,13 @@ export function createStandbyServer({
         const localRole = await roleStore.ensure()
         if (localRole.state !== 'active') {
           sendJson(response, 409, { error: 'role_state_not_active', message: '本机当前不是活动写者，不能执行激活准备。' })
+          return
+        }
+        if (autoSyncController.isSyncing()) {
+          sendJson(response, 409, {
+            error: 'auto_sync_in_progress',
+            message: '自动同步正在推送增量，请稍后再执行激活准备。',
+          })
           return
         }
         const operation = operations.start('activation-prepare', {
@@ -1604,5 +1879,28 @@ export function createStandbyServer({
     })
     return startupRoleCheck
   }
+  let autoSyncClosed = false
+  const stopAutoSync = () => {
+    autoSyncClosed = true
+    autoSyncController.stop()
+  }
+  const originalClose = server.close.bind(server)
+  server.close = (...args) => {
+    stopAutoSync()
+    return originalClose(...args)
+  }
+  if (autoSync === true) server.on('listening', () => {
+    readAutoSyncConfig(effectiveStateDir)
+      .then(config => {
+        if (autoSyncClosed) return null
+        return autoSyncController.configure(config, { silent: true, persist: false })
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!autoSyncClosed) autoSyncController.start()
+      })
+  })
+  server.on('close', () => stopAutoSync())
+  server.autoSync = autoSyncController
   return server
 }

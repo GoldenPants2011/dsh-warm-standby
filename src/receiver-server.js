@@ -3,6 +3,7 @@ import path from 'node:path'
 import { ActivationApplyError, applyActivationDshData } from './activation-apply.js'
 import { collectTargetPreflight, probeTargetSystem } from './activation-preflight.js'
 import { APP_INFO } from './app-info.js'
+import { readAutoSyncConfig } from './auto-sync.js'
 import { getActivityLogger } from './activity-log.js'
 import { deriveLinkKeys, LinkError, openLinkPayload, sealLinkPayload } from './link-crypto.js'
 import {
@@ -28,6 +29,7 @@ import { createOperationTracker } from './operation-progress.js'
 
 const PURPOSE_BY_PATH = new Map([
   ['/api/link/ping', 'ping'],
+  ['/api/link/source-status', 'source-status'],
   ['/api/link/staging-state', 'staging-state'],
   ['/api/link/stage/begin', 'stage-begin'],
   ['/api/link/stage/chunk', 'stage-chunk'],
@@ -98,6 +100,7 @@ export function createReceiverServer({
   pathMappingStore = null,
   standbyPaths = null,
   progress = null,
+  startupGuard = null,
 }) {
   if (!stateDir) throw new Error('stateDir is required')
   const paths = standbyPaths ?? resolveStandbyPaths({ stateDir, side: 'target', stagingDirOverride: stagingDir })
@@ -228,6 +231,24 @@ export function createReceiverServer({
             roleError,
             roleCheck,
           }
+        } else if (purpose === 'source-status') {
+          const statusPayload = parseJsonPayload(opened.plaintext)
+          if (statusPayload.protocol !== LINK_PROTOCOL_VERSION) {
+            throw new ReceiverError('unsupported_protocol', '链路协议版本不匹配。')
+          }
+          let guardStatus = null
+          if (startupGuard && typeof startupGuard.noteSourceStatus === 'function') {
+            await startupGuard.noteSourceStatus(statusPayload)
+            guardStatus = typeof startupGuard.getStatus === 'function' ? startupGuard.getStatus() : null
+          }
+          await mirrorSourceRole(stateDir, statusPayload.sourceRole).catch(() => null)
+          payload = {
+            ok: true,
+            protocol: LINK_PROTOCOL_VERSION,
+            receivedAt: new Date().toISOString(),
+            startupGuard: guardStatus,
+            autoSyncEnabled: (await readAutoSyncConfig(stateDir)).enabled,
+          }
         } else if (purpose === 'staging-state') {
           const requestPayload = parseJsonPayload(opened.plaintext)
           if (requestPayload.protocol !== LINK_PROTOCOL_VERSION) {
@@ -265,6 +286,9 @@ export function createReceiverServer({
               first?.code ?? 'role_state_blocked',
               first?.message ?? '两端角色状态不允许写入目标暂存。',
             )
+          }
+          if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
+            throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动推送。')
           }
           payload = await receiver.beginBatch(beginPayload)
           beginInbound('stage', 'stage-receive', {
@@ -395,6 +419,9 @@ export function createReceiverServer({
               first?.code ?? 'role_state_blocked',
               first?.message ?? '两端角色状态不允许写入目标工作区文件暂存。',
             )
+          }
+          if (beginPayload.automation === 'auto-sync' && !(await readAutoSyncConfig(stateDir)).enabled) {
+            throw new ReceiverError('target_auto_sync_disabled', '目标端已关闭自动同步，拒绝源端自动工作区文件推送。')
           }
           payload = await workspaceFilesStore.begin({
             syncId: beginPayload.syncId,

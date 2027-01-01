@@ -54,6 +54,7 @@ async function measureDir(directory, state, relativePrefix, depth = 0) {
           relativePath: `${relativePrefix}/${entry.name}`,
           sourcePath: full,
           sizeBytes: info.size,
+          mtimeMs: info.mtimeMs,
         })
       }
     } else {
@@ -204,6 +205,7 @@ export async function scanWorkspaceFiles({
             relativePath: entry.name,
             sourcePath: full,
             sizeBytes: info.size,
+            mtimeMs: info.mtimeMs,
           })
         }
       } else {

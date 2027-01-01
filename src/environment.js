@@ -186,7 +186,7 @@ async function readProfilePlugins(profileDir, warnings) {
   }
 }
 
-async function readWorkspaceState(dshHome, warnings) {
+export async function readWorkspaceState(dshHome, warnings) {
   const file = path.join(dshHome, 'storages', 'workspace.json')
   const empty = {
     file,

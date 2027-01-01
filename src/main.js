@@ -92,6 +92,7 @@ const server = createStandbyServer({
   ...(stateDir ? { stateDir } : {}),
   peerUrl,
   linkKeyFile,
+  autoSync: true,
 })
 
 const startupRoleCheck = await server.runStartupRoleCheck()

@@ -58,6 +58,7 @@ export async function syncToStaging({
   client,
   sourceRole = createInitialRoleState('source'),
   onProgress = null,
+  automation = null,
 }) {
   if (!currentManifest?.ready) {
     throw new LinkError('source_manifest_not_ready', '源端清单尚未就绪，不能同步到目标暂存。')
@@ -110,6 +111,7 @@ export async function syncToStaging({
     sourceManifest: currentManifest,
     sourceRole,
     operations,
+    ...(typeof automation === 'string' && automation ? { automation } : {}),
   })
   let bytes = 0
   let chunks = 0

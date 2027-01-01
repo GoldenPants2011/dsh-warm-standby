@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { constants as zlibConstants, zstdCompressSync } from 'node:zlib'
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { createInitialRoleState } from '../src/role-state.js'
 import { createStandbyServer } from '../src/server.js'
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
@@ -118,6 +119,10 @@ test('serves the standalone shell and a read-only environment API', async t => {
   assert.match(scriptText, /button-guide/)
   assert.match(scriptText, /按钮说明/)
   assert.match(scriptText, /result-highlight/)
+  assert.match(scriptText, /renderAutoSyncCard/)
+  assert.match(scriptText, /api\/auto-sync/)
+  assert.match(scriptText, /自动同步（空闲时增量推送）/)
+  assert.match(scriptText, /两端开关都开启/)
   assert.match(scriptText, /仅写入（未翻转所有权）/)
   assert.match(scriptText, /phase-jump/)
   assert.match(scriptText, /back-to-top/)
@@ -288,4 +293,73 @@ test('rejects unsupported methods and unknown routes', async t => {
   const missingPage = await fetch(`${baseUrl}/not-found`)
   assert.equal(missingPage.status, 404)
   assert.match(await missingPage.text(), /未找到页面/)
+})
+
+test('auto-sync API defaults to disabled and persists validated settings', async t => {
+  const fixture = await createReadyFixture(t)
+  await mkdir(fixture.stateDir, { recursive: true })
+  await writeFile(
+    path.join(fixture.stateDir, 'role-state.json'),
+    JSON.stringify(createInitialRoleState('source'), null, 2),
+  )
+
+  const initialResponse = await fetch(`${fixture.baseUrl}/api/auto-sync`)
+  assert.equal(initialResponse.status, 200)
+  const initial = await initialResponse.json()
+  assert.equal(initial.enabled, false)
+  assert.equal(initial.pollMs, 3000)
+  assert.equal(initial.quietMs, 10000)
+  assert.equal(initial.configured, false)
+  assert.equal(initial.targetAutoSyncEnabled, null)
+
+  const savedResponse = await fetch(`${fixture.baseUrl}/api/auto-sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true, pollMs: 2000, quietMs: 5000 }),
+  })
+  assert.equal(savedResponse.status, 200)
+  const saved = await savedResponse.json()
+  assert.equal(saved.enabled, true)
+  assert.equal(saved.pollMs, 2000)
+  assert.equal(saved.quietMs, 5000)
+  const persisted = JSON.parse(await readFile(path.join(fixture.stateDir, 'auto-sync.json'), 'utf8'))
+  assert.equal(persisted.schema, 'dsh-warm-standby/auto-sync@1')
+  assert.equal(persisted.enabled, true)
+  assert.equal(persisted.pollMs, 2000)
+  assert.equal(persisted.quietMs, 5000)
+
+  const noJson = await fetch(`${fixture.baseUrl}/api/auto-sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: '{}',
+  })
+  assert.equal(noJson.status, 415)
+  const empty = await fetch(`${fixture.baseUrl}/api/auto-sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(empty.status, 400)
+  assert.equal((await empty.json()).error, 'auto_sync_config_empty')
+  const invalid = await fetch(`${fixture.baseUrl}/api/auto-sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ pollMs: 100 }),
+  })
+  assert.equal(invalid.status, 400)
+  assert.equal((await invalid.json()).error, 'auto_sync_config_invalid')
+  const disabled = await fetch(`${fixture.baseUrl}/api/auto-sync`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  })
+  assert.equal(disabled.status, 200)
+  assert.equal((await disabled.json()).enabled, false)
+
+  const runGet = await fetch(`${fixture.baseUrl}/api/auto-sync/run`)
+  assert.equal(runGet.status, 405)
+  assert.equal(runGet.headers.get('allow'), 'POST')
+  const unconfiguredRun = await fetch(`${fixture.baseUrl}/api/auto-sync/run`, { method: 'POST' })
+  assert.equal(unconfiguredRun.status, 409)
+  assert.equal((await unconfiguredRun.json()).error, 'staging_not_configured')
 })

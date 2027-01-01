@@ -152,6 +152,7 @@ export async function syncWorkspaceFilesToTarget({
   chunkBytes = null,
   maxFiles,
   onProgress = null,
+  automation = null,
 } = {}) {
   if (!client) throw new Error('client is required')
   onProgress?.({ phase: 'manifest', message: '盘点并生成工作区文件清单' })
@@ -162,7 +163,12 @@ export async function syncWorkspaceFilesToTarget({
     ...(Number.isFinite(maxFiles) ? { maxFiles } : {}),
   })
   const syncId = randomUUID()
-  const begin = await client.workspaceFilesBegin({ syncId, manifest, sourceRole })
+  const begin = await client.workspaceFilesBegin({
+    syncId,
+    manifest,
+    sourceRole,
+    ...(typeof automation === 'string' && automation ? { automation } : {}),
+  })
   const needed = Array.isArray(begin.neededDigests) ? begin.neededDigests : []
   const neededSet = new Set()
   for (const digest of needed) {

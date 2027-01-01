@@ -50,6 +50,8 @@
 | 配置 | `src/environment.js`、`src/standby-paths.js`、`src/state.js`、`src/path-mapping.js` | DSH 环境检测、热备目录、应用状态、路径映射 |
 | 清单 | `src/manifest.js`、`src/zstd-frames.js`、`src/attachments.js`、`src/incremental.js`、`src/credentials.js` | 清单、Zstd 帧校验、附件哈希、增量、只读凭据盘点 |
 | 同步 | `src/link-crypto.js`、`src/link-client.js`、`src/staging-engine.js`、`src/staging-sync.js`、`src/profile-sync.js` | 密钥/加密信封、源端链路客户端、目标暂存状态机、暂存/Profile 同步 |
+| 自动同步 | `src/auto-sync.js` | 源端活动元数据指纹（DSH 数据 + 工作区文件）、安静窗口、默认关闭的双端开关、自动增量同步控制器与源端状态心跳 |
+| 目标启动闸门 | `src/target-startup-guard.js` | 目标 DSH 进程探测、源端心跳校验、DSH 启动时两次连续确认与告警记录 |
 | 工作区文件 | `src/workspace-files.js`、`src/workspace-files-sync.js`、`src/workspace-registry.js` | 完整镜像盘点、内容寻址对象同步、`workspace.json` 重写 |
 | 会话对齐 | `src/session-alignment.js`、`src/session-alignment-preview.js`、`src/session-projections.js` | 路径/分组规划与改写、目标预览任务、标题投影缓存回填 |
 | 目标写入 | `src/activation-backup.js`、`src/activation-apply.js`、`src/workspace-files-apply.js`、`src/profile-install.js` | 激活前备份、会话/附件/workspace 写入、目标工作区文件写入、Profile 安装 |
@@ -302,6 +304,7 @@
 | 写栅栏失败恢复 | `POST /api/activation/release-fence`（仅失败于写入计划阶段、未写入任何目标文件且目标端为同代次待命时允许，需 `confirm:true`） |
 | 配置、日志与健康 | `GET/POST /api/storage`、`GET /api/logs`、`GET /api/health` |
 | 操作进度 | `GET /api/progress`（当前进程内最近的操作状态） |
+| 自动同步 | `GET/POST /api/auto-sync`（读取或保存源端开关/间隔/安静窗口）、`POST /api/auto-sync/run`（立即同步一次） |
 
 目标端回环 API：
 
@@ -309,6 +312,7 @@
 | --- | --- |
 | 状态 | `GET /api/target/status` |
 | 操作进度 | `GET /api/target/progress`（与接收端共享的进程内操作状态） |
+| 自动同步开关 | `GET/POST /api/target/auto-sync`（目标端自动同步开关；`GET /api/target/status` 同时返回开关、启动闸门与源端心跳摘要） |
 | 路径映射 | `GET/PUT /api/target/path-mapping` |
 | 预览与写入计划 | `POST /api/target/session-alignment/preview`、`POST /api/target/workspace-files/plan` |
 | 写入与备份 | `POST /api/target/workspace-files/apply`、`POST /api/target/activation/backup`、`POST /api/target/activation/apply`、`POST /api/target/profile/install` |

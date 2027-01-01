@@ -29,6 +29,8 @@ const state = {
   dshDataApplyError: null,
   dshDataApplyResult: null,
   operations: [],
+  togglingAutoSync: false,
+  autoSyncError: null,
 }
 
 const collapsedCards = new Set()
@@ -801,6 +803,184 @@ function renderStats(data) {
       fmtBytes(totalBytes),
       `含 workspace · ${numberFormatter.format(workspace.count ?? 0)} 个工作区`,
     ),
+  )
+}
+
+async function toggleTargetAutoSync() {
+  if (state.togglingAutoSync || !state.data) return
+  state.togglingAutoSync = true
+  state.autoSyncError = null
+  render()
+  try {
+    const response = await fetch('/api/target/auto-sync', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: state.data.autoSync?.enabled !== true }),
+    })
+    let payload = null
+    try {
+      payload = await response.json()
+    } catch {
+      payload = null
+    }
+    if (!response.ok) {
+      throw new Error(payload?.message ?? `更新目标端自动同步开关失败（HTTP ${response.status}）。`)
+    }
+  } catch (error) {
+    state.autoSyncError = error?.message ?? String(error)
+  } finally {
+    state.togglingAutoSync = false
+  }
+  await loadStatus()
+}
+
+function renderAutoSyncCard(data) {
+  const autoSync = data.autoSync ?? { enabled: false, sourceEnabled: null }
+  const both = autoSync.enabled === true && autoSync.sourceEnabled === true
+  const sourceLabel = autoSync.sourceEnabled === true ? '源端开启' : autoSync.sourceEnabled === false ? '源端关闭' : '源端未知'
+  const body = []
+  if (state.autoSyncError) {
+    body.push(h(
+      'div',
+      { className: 'alert alert-error', role: 'alert' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+      h('div', { className: 'alert-body' }, h('strong', null, '更新自动同步开关失败'), h('p', null, state.autoSyncError)),
+    ))
+  }
+  body.push(
+    h(
+      'div',
+      { className: 'kv-list' },
+      kv('目标端自动同步开关', autoSync.enabled ? '已开启' : '已关闭'),
+      kv('源端自动同步开关（最近心跳）', autoSync.sourceEnabled === true ? '已开启' : autoSync.sourceEnabled === false ? '已关闭' : '未知（尚未收到源端状态心跳）'),
+      kv('自动推送是否生效', both ? '两端都开启；源端空闲时会自动推送到目标暂存' : '未生效：需要源端与目标端都开启'),
+    ),
+    h(
+      'div',
+      { className: 'manifest-actions' },
+      h(
+        'button',
+        {
+          className: 'btn',
+          type: 'button',
+          onClick: toggleTargetAutoSync,
+          disabled: state.togglingAutoSync || !data.autoSync,
+          title: '切换目标端自动同步开关。关闭后接收端会拒绝源端的自动推送批次；源端的手动同步与激活流程仍可用。',
+        },
+        state.togglingAutoSync ? '保存中…' : (autoSync.enabled ? '关闭目标端自动同步' : '开启目标端自动同步'),
+      ),
+    ),
+  )
+  return card(
+    {
+      title: '自动同步两端开关（目标端）',
+      badges: [
+        badge(autoSync.enabled ? '目标端开启' : '目标端关闭', autoSync.enabled ? 'success' : 'neutral'),
+        badge(sourceLabel, autoSync.sourceEnabled === true ? 'success' : 'neutral'),
+      ],
+      note: '自动同步默认关闭，需要源端与目标端都开启；任一端关闭时源端不会自动推送。目标端开关只限制源端的自动同步批次，手动同步、激活流程与启动闸门不受影响。',
+    },
+    ...body,
+  )
+}
+
+function guardStateInfo(guard) {
+  if (!guard) return { label: '尚未运行', tone: 'neutral' }
+  if (guard.state === 'initial') return { label: '等待首次检测', tone: 'neutral' }
+  if (guard.state === 'dsh_running_ready') return { label: '目标 DSH 运行中 · 确认通过', tone: 'success' }
+  if (guard.state === 'dsh_running_unsafe') return { label: '目标 DSH 运行中 · 确认未通过', tone: 'error' }
+  if (guard.state === 'dsh_stopped') {
+    return guard.ready === true
+      ? { label: '目标 DSH 已停止 · 启动前检查通过', tone: 'success' }
+      : { label: '目标 DSH 已停止 · 启动前检查未通过', tone: 'warn' }
+  }
+  if (guard.state === 'unknown') return { label: '目标 DSH 进程状态未知', tone: 'warn' }
+  if (guard.state === 'error') return { label: '启动闸门检测失败', tone: 'error' }
+  return { label: guard.state ?? '未知', tone: 'neutral' }
+}
+
+function renderStartupGuardCard(data) {
+  const guard = data.startupGuard
+  const info = guardStateInfo(guard)
+  const body = []
+  if (!guard) {
+    body.push(h(
+      'div',
+      { className: 'manifest-loading', role: 'status' },
+      h('span', { className: 'spinner', 'aria-hidden': 'true' }),
+      h('span', null, '等待启动安全闸门首次检测…（接收端需要运行 0.2.5 或更新版本）'),
+    ))
+  } else {
+    const alertClass = guard.state === 'dsh_running_unsafe' || guard.state === 'error'
+      ? 'alert alert-error'
+      : guard.state === 'dsh_running_ready' || (guard.state === 'dsh_stopped' && guard.ready === true)
+        ? 'alert alert-success'
+        : 'alert alert-warn'
+    const alertText = guard.state === 'dsh_running_unsafe'
+      ? '目标端 DSH 正在运行，但“源端已排空 + 同步已完成”的安全确认未通过。请立即确认源端 DSH 已停止、数据已安静且同步完成；本应用只告警，不会结束 DSH 进程。'
+      : guard.state === 'dsh_running_ready'
+        ? '已检测到目标端 DSH 运行，两次连续确认均通过：源端数据已安静、自动同步完成，且目标暂存与源端同步结果一致。仍请自行确认源端 DSH 已停止以避免双写。'
+        : guard.state === 'dsh_stopped'
+          ? (guard.ready === true
+              ? '目标端 DSH 已停止；启动前检查通过（源端已排空、同步已完成、暂存一致）。此时启动目标 DSH 仍需完成所有权翻转等正式流程。'
+              : '目标端 DSH 已停止；启动前检查尚未通过，请查看下方阻断原因。')
+          : guard.state === 'unknown'
+            ? '无法探测目标端 DSH 进程状态，不能给出启动确认。'
+            : guard.state === 'error'
+              ? '启动安全闸门检测失败，不能给出启动确认。'
+              : '尚未完成检测。'
+    body.push(h(
+      'div',
+      { className: alertClass, role: alertClass.includes('error') ? 'alert' : 'status' },
+      h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, guard.state === 'dsh_running_unsafe' || guard.state === 'error' ? '!' : guard.state === 'dsh_stopped' && !guard.ready ? '!' : '✓'),
+      h('div', { className: 'alert-body' }, h('strong', null, info.label), h('p', null, alertText)),
+    ))
+    const source = guard.source
+    const local = guard.sync ?? {}
+    const stagingMatch = Boolean(source?.sync?.stagingUpdatedAt) && source.sync.stagingUpdatedAt === local.localStagingUpdatedAt
+    const workspaceMatch = Boolean(source?.sync?.workspaceFilesUpdatedAt) && source.sync.workspaceFilesUpdatedAt === local.localWorkspaceFilesUpdatedAt
+    const confirmations = Array.isArray(guard.confirmations) ? guard.confirmations : []
+    const confirmationText = confirmations.length === 0
+      ? '尚未确认'
+      : confirmations.map((item, index) => `第 ${index + 1} 次：${item.pass ? '通过' : '未通过'}`).join(' · ')
+    body.push(h(
+      'div',
+      { className: 'kv-list' },
+      kv('目标 DSH 进程', `${guard.targetDshProcessCount ?? '—'} 个${guard.dshRunning === true ? '（正在运行）' : guard.dshRunning === false ? '（未运行）' : '（未知）'}`),
+      kv('最近检测', fmtTime(guard.checkedAt)),
+      kv('目标端角色', guard.targetRole ? `${guard.targetRole.state} / ${guard.targetRole.owner} / 代次 ${guard.targetRole.generation ?? '—'}` : '—'),
+      kv('源端状态心跳', source?.heartbeatAt ? `${fmtTime(source.heartbeatAt)}（${Math.round((source.ageMs ?? 0) / 100) / 10} 秒前${source.fresh ? '，新鲜' : '，已过期'}）` : '尚未收到'),
+      kv('源端已排空', source ? `${source.drained ? '是' : '否'}（已安静 ${Math.round((source.quietForMs ?? 0) / 100) / 10} 秒 / 窗口 ${Math.round((source.quietMs ?? 0) / 1000)} 秒）` : '—'),
+      kv('源端自动同步完成', source ? `${source.sync?.synced ? '是' : '否'}（最近完成 ${fmtTime(source.sync?.completedAt)}）` : '—'),
+      kv('目标暂存与源端同步结果一致', source ? (stagingMatch ? '是' : '否') : '—'),
+      kv('目标工作区文件暂存一致', source ? (workspaceMatch ? '是' : '否') : '—'),
+      kv('双重确认记录', confirmationText),
+    ))
+    if (guard.blockers?.length) {
+      body.push(h(
+        'div',
+        { className: 'alert alert-error', role: 'alert' },
+        h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+        h('div', { className: 'alert-body' }, h('strong', null, '阻断原因'), ...guard.blockers.map(item => h('p', null, item.message))),
+      ))
+    }
+    if (guard.warnings?.length) {
+      body.push(h(
+        'div',
+        { className: 'alert alert-warn', role: 'status' },
+        h('div', { className: 'alert-icon', 'aria-hidden': 'true' }, '!'),
+        h('div', { className: 'alert-body' }, h('strong', null, '注意事项'), ...guard.warnings.map(item => h('p', null, item.message))),
+      ))
+    }
+  }
+  return card(
+    {
+      title: '目标 DSH 启动安全闸门',
+      badges: [badge(info.label, info.tone)],
+      note: '目标端持续探测本机 DSH 进程；检测到 DSH 启动时，自动连续两次确认源端已排空（DSH 会话/附件/工作区数据安静）且最近自动同步完成、目标暂存与源端同步结果一致。确认不通过只高亮告警并记录活动日志，不会结束 DSH 进程。',
+    },
+    ...body,
   )
 }
 
@@ -1708,6 +1888,8 @@ function render() {
     grid.append(renderStatusCard(data))
     grid.append(renderStorageCard(data))
     main.append(grid)
+    main.append(renderStartupGuardCard(data))
+    main.append(renderAutoSyncCard(data))
     main.append(renderStagingCard(data))
     main.append(renderProfileCard(data))
     main.append(renderPathMappingCard(data))

@@ -101,6 +101,13 @@ export class LinkClient {
     })
   }
 
+  async reportSourceStatus(payload = {}) {
+    return this.request('source-status', 'source-status', {
+      protocol: LINK_PROTOCOL,
+      ...payload,
+    }, { timeoutMs: Math.min(this.timeoutMs, 10000) })
+  }
+
   async stagingState() {
     return this.request('staging-state', 'staging-state', { protocol: LINK_PROTOCOL })
   }
