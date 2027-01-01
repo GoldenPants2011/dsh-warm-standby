@@ -3,6 +3,9 @@ import { decodeZstdFrame, isSingleHeaderLine, scanZstdFrames } from './zstd-fram
 
 const CHECKSUM_OPTIONS = { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
 const DRIVE_ROOT = /^[A-Za-z]:\\$/
+// Raise this whenever path rewrite behavior changes in a way that must be
+// re-applied to already aligned target sessions.
+export const SESSION_REWRITE_VERSION = 2
 
 function blocker(code, message) {
   return { code, message, scope: 'target' }
@@ -369,8 +372,11 @@ function rewritePathString(value, roots) {
 
 function rewriteValue(value, roots, stats) {
   if (Array.isArray(value)) {
-    for (const item of value) rewriteValue(item, roots, stats)
-    return false
+    let changed = false
+    for (const item of value) {
+      if (rewriteValue(item, roots, stats)) changed = true
+    }
+    return changed
   }
   if (!value || typeof value !== 'object') return false
   let changed = false

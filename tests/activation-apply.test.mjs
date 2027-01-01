@@ -212,6 +212,17 @@ test('activation apply rewrites only changed sessions and copies only new attach
   assert.equal(repeat.attachmentsRemoved, 0)
   assert.equal(repeat.attachmentsUnchanged, 1)
 
+  // A rewrite-engine upgrade invalidates the memoized target stats even when
+  // the source hash and target file are unchanged.
+  const applyRecordFile = path.join(fixture.stateDir, 'activation-apply-run.json')
+  const legacyRecord = JSON.parse(await readFile(applyRecordFile, 'utf8'))
+  delete legacyRecord.applied.rewriteVersion
+  await writeFile(applyRecordFile, JSON.stringify(legacyRecord, null, 2), 'utf8')
+  const upgraded = await applyActivationDshData({ ...base, now: new Date('2026-01-02T03:05:30.000Z') })
+  assert.equal(upgraded.sessions, 1)
+  assert.equal(upgraded.sessionsUnchanged, 0)
+  assert.equal(upgraded.applied.rewriteVersion, 2)
+
   // A new attachment is copied without touching the existing object/session.
   const newDigest = 'c'.repeat(64)
   const newObject = path.join(fixture.stagingDir, 'attachments', 'v1', 'objects', 'cc', newDigest)

@@ -8,6 +8,7 @@ import {
   buildRewriteRoots,
   buildSessionAlignmentPlan,
   rewriteSessionBuffer,
+  SESSION_REWRITE_VERSION,
   validateRewrittenSessionBuffer,
 } from './session-alignment.js'
 import { rewriteWorkspaceRegistryPaths } from './workspace-registry.js'
@@ -217,7 +218,10 @@ export async function applyActivationDshData({
   const targetRoot = path.resolve(dshHome)
   const fingerprint = mappingFingerprint(mappingView)
   const previousRecord = await readActivationApplyRecord(stateDir)
-  const previousApplied = previousRecord?.applied?.mappingFingerprint === fingerprint ? previousRecord.applied : null
+  const previousApplied = previousRecord?.applied?.mappingFingerprint === fingerprint
+    && previousRecord.applied.rewriteVersion === SESSION_REWRITE_VERSION
+    ? previousRecord.applied
+    : null
   const previousSessions = previousApplied?.sessions && typeof previousApplied.sessions === 'object'
     ? previousApplied.sessions
     : {}
@@ -481,6 +485,7 @@ export async function applyActivationDshData({
     applyBackup: '仅本次发生变化的会话、workspace.json、被移除的旧会话/附件与 Profile 会写入 oldRoot；未变化的附件不再整树复制。',
     sessionProjections,
     applied: {
+      rewriteVersion: SESSION_REWRITE_VERSION,
       mappingFingerprint: fingerprint,
       sessions: nextAppliedSessions,
     },

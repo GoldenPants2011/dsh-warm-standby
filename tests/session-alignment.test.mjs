@@ -278,18 +278,27 @@ test('rewrites cwd and nested path fields while preserving unrelated frames and 
     frameLines([JSON.stringify(header)]),
     frameLines(events.map(item => JSON.stringify(item))),
     frameLines([JSON.stringify({ type: 'd', data: { value: 1 } })]),
+    frameLines([JSON.stringify({
+      type: 'deliverables/presented',
+      data: {
+        files: [
+          { path: 'C:\\source\\w1\\docs\\review\\index.html', description: 'review' },
+          { path: 'C:\\source\\other\\outside.html', description: 'outside' },
+        ],
+      },
+    })]),
   ])
   const originalCopy = Buffer.from(input)
   const result = rewriteSessionBuffer(input, [
     { sourcePath: 'C:\\source\\w1', targetPath: 'D:\\target\\w1' },
   ])
   assert.deepEqual(input, originalCopy)
-  assert.equal(result.stats.frames, 3)
-  assert.equal(result.stats.changedFrames, 2)
-  assert.equal(result.stats.rewrittenFields, 4)
+  assert.equal(result.stats.frames, 4)
+  assert.equal(result.stats.changedFrames, 3)
+  assert.equal(result.stats.rewrittenFields, 5)
   const scan = scanZstdFrames(result.buffer)
   assert.equal(scan.tornStart, undefined)
-  assert.equal(scan.frames.length, 3)
+  assert.equal(scan.frames.length, 4)
   const plaintexts = scan.frames.map(frame =>
     decodeZstdFrame(result.buffer.subarray(frame.start, frame.end)).toString('utf8'))
   assert.equal(plaintexts[0].split('\n').filter(Boolean).length, 1)
@@ -303,4 +312,8 @@ test('rewrites cwd and nested path fields while preserving unrelated frames and 
   assert.equal(rewrittenEvents[2].data.cwd, 'C:\\source\\other')
   assert.equal(rewrittenEvents[2].data.text, 'C:\\source\\w1\\history')
   assert.deepEqual(JSON.parse(plaintexts[2].trim()), { type: 'd', data: { value: 1 } })
+  const deliverables = JSON.parse(plaintexts[3].trim())
+  assert.equal(deliverables.data.files[0].path, 'D:\\target\\w1\\docs\\review\\index.html')
+  assert.equal(deliverables.data.files[0].description, 'review')
+  assert.equal(deliverables.data.files[1].path, 'C:\\source\\other\\outside.html')
 })

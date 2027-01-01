@@ -1,6 +1,6 @@
 # 架构说明
 
-本文说明 `dsh-warm-standby` 0.4.0 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
+本文说明 `dsh-warm-standby` 0.4.1 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 设计目标
 
@@ -96,6 +96,8 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 - 每次成功写入记录到 `standby-refresh.json`：`parts` 包含 `workspaceFiles`、`dshData`、`profile`，工作区/DSH 部分还记录写入时的 `mappingUpdatedAt`。提升要求工作区与 DSH 都“新鲜”（记录 `updatedAt` 等于当前暂存状态更新时间，且映射版本一致）；若存在 Profile 快照，Profile 也必须新鲜。后续同步改变快照或修改映射会使对应刷新记录过期。已新鲜的部分在“立即同步”或提升时直接跳过写入。
 
 `activation-backup.js` 负责备份目标现有 DSH 数据与 Profile；`activation-apply.js` 负责增量会话/附件/workspace 写入与回滚（变化和被移除项的旧副本保留在 `activation-apply/<runId>/old`，并记录已应用会话的源哈希/目标大小/mtime 供下次跳过）；`workspace-files-apply.js` 负责映射工作区增量写入、覆盖前备份与校验缓存；`profile-install.js` 负责 Profile 安装；`profile-sync.js` 的暂存清理始终保留当前 `bundleId` 对应包与最新一个额外包，避免删除正在引用的暂存包。这些引擎沿用原实现，但不再要求源端写栅栏或所有权代次。关系文件和刷新记录等状态文件采用“临时文件 + 串行/重试 rename（`atomic-file.js`）”，吸收 Windows 上被杀毒/索引/并发读取短暂占用的 `EPERM`/`EBUSY`。
+
+会话改写会按工作区映射替换所有 `cwd`/`path` 字段（包括数组内嵌字段，如 DSH 交付物事件 `deliverables/presented` 的 `data.files[].path`），并把改写引擎版本写入 `activation-apply-run.json`；版本提升后已对齐会话会强制重写一次，避免旧缓存继续产生源端路径链接。改写仍保留消息正文中的历史文本，不改变会话事件数量和顺序。
 
 ## 计划内提升协议
 
