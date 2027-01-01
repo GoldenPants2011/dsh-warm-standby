@@ -809,6 +809,14 @@ function autoSyncStatusNodes() {
           : '尚未取得目标端状态',
       ),
       kv(
+        'DSH 活动',
+        activity
+          ? (activity.busy
+              ? `工作中：进行中的回合 ${activity.activeTurns ?? 0} 个、未结束的后台任务 ${activity.runningJobs ?? 0} 个`
+              : `空闲（已检查 ${activity.sessionsWithLogs ?? 0} 个会话日志）`)
+          : '等待首次检测',
+      ),
+      kv(
         '最近活动',
         activity
           ? `DSH ${activity.dshFiles} 个文件 · 工作区 ${activity.workspaces} 个工作区 / ${activity.workspaceFiles} 个文件${activity.ok ? '' : '（盘点存在问题）'}`
@@ -1048,7 +1056,7 @@ function renderAutoSyncCard() {
       stage: '03',
       title: '自动同步（空闲时增量推送）',
       badges,
-      note: '默认关闭。只有源端与目标端都开启、且源端为活动写者时才会自动检测。约每 3 秒只读检查 DSH 会话/附件/工作区注册与工作区文件的元数据；这些数据连续安静达到安静窗口、且没有其他同步或激活操作时，自动生成清单、与本地基线比较，并把会话/附件/workspace.json 与工作区文件增量推送到目标暂存。不写目标活动数据、不自动启动 DSH，也不同步 Profile 插件。',
+      note: '默认关闭。只有源端与目标端都开启、且源端为活动写者时才会自动检测。约每 3 秒只读检查 DSH 会话/附件/工作区注册与工作区文件的元数据，并增量读取 DSH 会话日志中的 turn/start、turn/end 与 job/registered、job/settled 事件：只要还有进行中的回合（思考/工具执行/编辑）或未结束的后台任务，就不会开始或继续安静计时。回合结束、后台任务清理且数据连续安静达到安静窗口、没有其他同步或激活操作时，才自动生成清单、与本地基线比较，并把会话/附件/workspace.json 与工作区文件增量推送到目标暂存。不写目标活动数据、不自动启动 DSH，也不同步 Profile 插件。',
     },
     h('div', { id: 'auto-sync-status' }, ...autoSyncStatusNodes()),
     controls,
@@ -1056,7 +1064,7 @@ function renderAutoSyncCard() {
     h(
       'p',
       { className: 'card-footnote' },
-      '判断依据是 DSH 数据与工作区文件是否安静；完全不写盘的等待中 Agent/后台任务无法被正面识别。源端为活动写者且两端开关都开启后，自动同步才会推送；这不是激活流程，不包含停源或所有权翻转。',
+      '安静判定已覆盖 DSH 自己的活动回合与已登记作业：即使思考或长命令执行期间暂不写盘也会保持等待，直到 turn/end 且后台任务 settle。DSH 会话日志不记录的独立外部进程或手工脚本写入仍只能通过文件变化与安静窗口判断。源端为活动写者且两端开关都开启后，自动同步才会推送；这不是激活流程，不包含停源或所有权翻转。',
     ),
   )
 }

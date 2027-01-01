@@ -362,3 +362,60 @@ test('receiver status payload exposes the target auto-sync switch and source hea
   })
   assert.equal(invalid.status, 400)
 })
+
+test('controller waits while a DSH turn is active even when no data changes', async () => {
+  const h = controllerHarness()
+  h.setSnapshot({
+    sessionActivity: {
+      ok: true,
+      busy: true,
+      reason: 'active-turn',
+      sessions: 1,
+      activeTurns: 1,
+      runningJobs: 0,
+    },
+  })
+  let status = await h.controller.tickOnce()
+  assert.equal(status.state, 'waiting')
+  assert.equal(status.reason, 'dsh_busy')
+  assert.equal(status.activity.busy, true)
+  assert.equal(status.activity.activeTurns, 1)
+  assert.equal(status.sessionActivity.busy, true)
+  assert.match(status.message, /进行中的回合/)
+  const busyHeartbeat = h.heartbeats.at(-1)
+  assert.equal(busyHeartbeat.activity.drained, false)
+  assert.equal(busyHeartbeat.activity.busy, true)
+  assert.equal(busyHeartbeat.activity.activeTurns, 1)
+  assert.equal(h.calls.length, 0)
+
+  h.setNow(15000)
+  status = await h.controller.tickOnce()
+  assert.equal(status.reason, 'dsh_busy')
+  assert.equal(h.calls.length, 0)
+
+  h.setSnapshot({
+    sessionActivity: {
+      ok: true,
+      busy: false,
+      reason: 'idle',
+      sessions: 1,
+      activeTurns: 0,
+      runningJobs: 0,
+    },
+  })
+  h.setNow(16000)
+  status = await h.controller.tickOnce()
+  assert.equal(status.state, 'waiting')
+  assert.equal(status.reason, 'quiet_window')
+  assert.equal(h.calls.length, 0)
+  h.setNow(25000)
+  status = await h.controller.tickOnce()
+  assert.equal(status.state, 'waiting')
+  assert.equal(h.calls.length, 0)
+  h.setNow(27000)
+  status = await h.controller.tickOnce()
+  assert.equal(h.calls.length, 1)
+  assert.equal(status.state, 'synced')
+  assert.equal(h.heartbeats.at(-1).activity.busy, false)
+  assert.equal(h.heartbeats.at(-1).activity.drained, true)
+})

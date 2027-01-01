@@ -58,6 +58,11 @@ function sanitizeSourceStatus(payload, receivedAtMs, receivedAt) {
       workspaceFiles: numberOrNull(source.activity?.workspaceFiles),
       workspaces: numberOrNull(source.activity?.workspaces),
       ok: source.activity?.ok === true,
+      busy: source.activity?.busy === true,
+      busyReason: stringOrNull(source.activity?.busyReason),
+      activeTurns: numberOrNull(source.activity?.activeTurns),
+      runningJobs: numberOrNull(source.activity?.runningJobs),
+      sessionsWithLogs: numberOrNull(source.activity?.sessionsWithLogs),
       lastActivityChangeAt: stringOrNull(source.activity?.lastActivityChangeAt),
     },
     autoSync: {
@@ -173,6 +178,7 @@ export function createTargetStartupGuard({
     const staleMs = record ? staleThresholdFor(record) : heartbeatStaleMs
     const fresh = Boolean(record && ageMs !== null && ageMs <= staleMs)
     const drained = record?.activity?.drained === true
+    const sourceBusy = record?.activity?.busy === true
     const synced = record?.sync?.synced === true
     const auto = record?.autoSync ?? null
     let pauseExplanation = null
@@ -217,7 +223,9 @@ export function createTargetStartupGuard({
           code: 'source_not_drained',
           message: pauseExplanation
             ? `${pauseExplanation.message}，未进行排空检测，无法确认源端已排空。`
-            : '源端 DSH 会话/附件/工作区数据尚未达到安静窗口，源端未排空。',
+            : sourceBusy
+              ? '源端 DSH 仍有进行中的回合或未结束的后台任务，源端未排空。'
+              : '源端 DSH 会话/附件/工作区数据尚未达到安静窗口，源端未排空。',
         })
       }
       if (!synced) {

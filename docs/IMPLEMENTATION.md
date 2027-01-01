@@ -2,7 +2,7 @@
 
 > 本文是暖备应用的功能、协议与实现细节参考。首次使用请先阅读 [README](../README.md)，部署与操作步骤见 [运维指南](OPERATIONS.md)，模块划分见 [架构说明](ARCHITECTURE.md)。
 
-本应用独立于 DSH 插件。当前版本为 **0.2.8 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、写栅栏进入与取消、默认关闭的两端开关空闲自动同步、只告警不拦截的目标 DSH 启动安全闸门，以及目标端备份占用盘点与确认清理。应用不会自动启动目标 DSH。
+本应用独立于 DSH 插件。当前版本为 **0.2.9 预览版**：已接入单桌面入口与局域网首次配对向导（含历史终端与全新终端的发现与匹配）、本机环境检测、清单与格式校验、本机基线与增量检测、源端到目标暂存快照的加密增量同步（Profile 插件包可安全暂存）、目标端独立回环状态界面、双端角色状态与写栅栏校验、可编辑路径映射（逐工作区勾选纳入/排除）、会话路径与分组对齐、未挂接历史会话默认排除、只读凭据盘点与同步安全策略、激活预检与确认、确认后的工作区文件/目标 DSH 数据写入（带备份与回滚）、受控激活执行器（单一编排、独立 CLI，可选停源与写入安静检查）、两端所有权翻转与回切协议、写栅栏进入与取消、默认关闭的两端开关空闲自动同步（含 DSH 回合/后台任务活动检测）、只告警不拦截的目标 DSH 启动安全闸门，以及目标端备份占用盘点与确认清理。应用不会自动启动目标 DSH。
 
 ## 当前已实现
 
@@ -15,14 +15,14 @@
   - 结果强调：关键操作结果（新增/覆盖/保持不变数量、有效期、检测时间、记录时间、变化摘要、写入数量等）自动加 `result-highlight`/`kv-highlight`/`result-inline-highlight` 样式；样式同时适配浅色与深色主题。
 - 空闲自动增量同步（默认关闭）与目标启动安全闸门：
   - `src/auto-sync.js` 是源端自动同步控制器。它约每 3 秒（`pollMs` 默认 3000，可用界面改为 500–60000 毫秒）只读计算活动指纹：`snapshotDshActivity` 汇总 DSH `sessions/attachments/storages` 的文件名/大小/mtime，`scanWorkspaceActivity` 以并发的只读元数据遍历汇总已纳入工作区文件的路径/大小/mtime（与完整盘点相同的纳入/排除规则；工作区文件项也带 `mtimeMs`，不改变清单和哈希格式）；工作区注册由 `readWorkspaceState` 读取。指纹不读取会话或工作区文件内容，也不扫描 Profile 插件。只有源端与目标端开关都开启时才计算活动指纹；任一端关闭时只发送轻量状态心跳，不做工作区扫描。
-  - 每次指纹变化会重置安静计时；只有指纹连续不变达到 `quietMs`（默认 10000，可改为 1000–600000 毫秒）且没有其他同步/激活操作时才进入自动同步。第一次同步会推送会话/附件/workspace.json 暂存与工作区文件暂存；之后只推送指纹发生变化的部分（会话/附件/workspace.json 对应 `stagingSignature`，工作区文件对应 `workspaceSignature`）。同步完成后重新取指纹，若期间又有变化则重新等待安静窗口。失败会记录错误并按 15 秒退避重试；不会更新用户基线（只在有基线时只读比较并显示摘要）。
+  - 每次指纹变化会重置安静计时；另外 `src/dsh-session-activity.js` 为每个 DSH 会话日志维护增量读取游标（只从上次完整帧边界读取新字节，不重复解压完整日志），只解析 `{"type":"turn/..."}` 与 `{"type":"job/..."}` 事件：`turn/start` 后到 `turn/end` 前视为回合进行中（思考、等待长命令、编辑期间即使不写盘也保持 busy）；`job/registered` 没有匹配的 `job/settled` 视为未结束的后台任务。只要任一会话存在进行中的回合或未结束作业，或会话活动读取失败，安静计时持续重置且不会同步；回合结束/作业结算后重新从检测到空闲的时刻开始计算安静窗口。每个会话独立记录活动与作业表，会话文件被截断/替换会重置游标；读取到残缺尾帧时停留在帧边界等待下次读取；超过 24 小时仍未结算的 turn/job 视为 DSH 异常退出遗留的陈旧事件并忽略。工作区/DSH 元数据指纹仍叠加生效。只有指纹连续不变达到 `quietMs`（默认 10000，可改为 1000–600000 毫秒）、没有进行中的回合/作业且没有其他同步/激活操作时才进入自动同步。第一次同步会推送会话/附件/workspace.json 暂存与工作区文件暂存；之后只推送指纹发生变化的部分（会话/附件/workspace.json 对应 `stagingSignature`，工作区文件对应 `workspaceSignature`）。同步完成后重新取指纹，若期间又有变化则重新等待安静窗口。失败会记录错误并按 15 秒退避重试；不会更新用户基线（只在有基线时只读比较并显示摘要）。
   - 自动同步需要同时满足：源端开关开启、目标端开关开启（源端通过心跳响应获知）、源端角色为 `active` 且 `owner=source`、已配置对端、活动盘点无问题、没有其他同步/执行操作。源端为写栅栏/已翻转、未配置对端、目标端开关关闭或未知时状态为暂停并显示原因。被接受的自动批次通过链路标记 `automation: "auto-sync"`；目标端关闭自动同步时，接收端在 `stage-begin` 与 `workspace-files-begin` 处直接返回 `target_auto_sync_disabled` 拒绝自动批次，手动批次不带该标记、仍可同步。自动同步不包含 Profile 插件投影、目标活动写入、停源或所有权翻转。
   - 配置持久化在各自状态目录的 `auto-sync.json`（`dsh-warm-standby/auto-sync@1`，默认 `{enabled:false,pollMs:3000,quietMs:10000}`）；源端接口 `GET/POST /api/auto-sync` 与 `POST /api/auto-sync/run`（手动忽略安静窗口执行一次，仍要求源端为活动写者且无其他操作），目标端接口 `GET/POST /api/target/auto-sync`。源端界面“自动同步（空闲时增量推送）”卡片提供开关、间隔、安静窗口、立即同步一次、状态/结果与目标闸门提示；目标端界面提供“自动同步两端开关（目标端）”卡片。自动同步循环只在真实源端入口 `src/main.js` 启动（库调用默认不启动），避免测试/嵌入程序产生后台活动。
-  - 状态心跳：源端每个轮询周期通过加密链路 `source-status`（`LinkClient.reportSourceStatus`）向目标发送 `activity`（是否 drained、安静时长、文件数）、`autoSync`（源端开关与状态）、`sync`（是否已同步、staging/workspace files 的目标 `updatedAt`、完成时间）与 `sourceRole`。目标端 `createTargetStartupGuard` 记录心跳（持久化到 `source-auto-sync-status.json`），响应中返回自身 `autoSyncEnabled` 与闸门状态；源端据此暂停/恢复并显示目标 DSH 状态。心跳失败不会改变同步结果，但会清空目标开关/闸门信息并把 `synced` 显示为未确认。
+  - 状态心跳：源端每个轮询周期通过加密链路 `source-status`（`LinkClient.reportSourceStatus`）向目标发送 `activity`（是否 drained、安静时长、文件数、是否 busy、进行中的回合数/未结束后台任务数、已检查日志数）、`autoSync`（源端开关与状态）、`sync`（是否已同步、staging/workspace files 的目标 `updatedAt`、完成时间）与 `sourceRole`。只有当没有进行中的回合/作业且安静窗口达标时 `drained` 才为 true；源端自动同步状态提供 `sessionActivity` 与 `activity.busy/activeTurns/runningJobs` 供界面显示。目标端 `createTargetStartupGuard` 记录心跳（持久化到 `source-auto-sync-status.json`），源端忙碌时其“源端已排空”阻断会明确提示进行中的回合或未结束的后台任务；响应中返回自身 `autoSyncEnabled` 与闸门状态；源端据此暂停/恢复并显示目标 DSH 状态。心跳失败不会改变同步结果，但会清空目标开关/闸门信息并把 `synced` 显示为未确认。
   - `src/target-startup-guard.js` 在目标接收端每约 3 秒调用 `probeTargetSystem` 探测 `DeepSeek Harness` 进程数。未运行时持续给出启动前检查（源端心跳新鲜、已排空、同步完成且本地 staging 与 workspace-files 暂存的 `updatedAt` 与源端报告一致）；检测到 DSH 运行后，连续执行两次完整确认（间隔默认 800 毫秒，第二次重新探测进程与重新读取源端心跳/暂存状态），两次均通过才标记 `dsh_running_ready`。缺心跳/过期、未排空、同步未完成、暂存不一致或探测失败都会列为阻断原因；第二次确认期间 DSH 退出时转为停止状态。结论分 `dsh_stopped`/`dsh_running_ready`/`dsh_running_unsafe`/`unknown`，只高亮告警并写活动日志（`target.dsh_started`、`target.dsh_stopped`、`target.startup_guard`），**不会结束 DSH 进程**。源端角色未进入写栅栏、目标端角色不是活动写者只作为注意事项提示，不作为阻断条件。目标端界面“目标 DSH 启动安全闸门”卡片展示进程数、检测时间、心跳、排空/同步/暂存匹配、双重确认记录、阻断与注意事项；目标端 `/api/target/status` 返回 `startupGuard` 与 `autoSync`。
   - 启动闸门的阻断原因会区分实际原因：源端自动同步关闭（`source_auto_sync_disabled`）、源端因非活动写者而暂停（`source_auto_sync_paused`）、目标端开关关闭（`target_auto_sync_disabled`）、正在同步（`source_sync_in_progress`）或真实未覆盖（`source_sync_incomplete`）；自动同步关闭/暂停时排空说明改为“未进行排空检测”，不再笼统报告同步未完成。目标端自动同步关闭时“开启目标端自动同步”按钮以主按钮高亮，源端已开启而目标端关闭时显示等待目标端开启的提示。
   - 流程链（顶部 01–07 阶段）由 `computeFlowStageIndex` 根据目标端持久记录（apply-run、备份、暂存）与两端角色计算，表示**当前流程所处步骤**，不是最近一次操作。例如完成过仅写入后，即使再手动单次同步暂存，源端仍为写栅栏、目标端仍保留 apply 记录，流程仍显示阶段 06；最近一次同步结果显示在栏目结果与顶部“操作进度”中。界面流程链的说明与悬停提示已明确这一点。
-  - `source-activity`/安静窗口是启发式：不写盘的等待中 Agent/后台任务无法被正面识别；Profile 插件与配置不参与自动指纹。启动闸门不能拦截目标 DSH 启动，仍需操作者先停止源端 DSH 并完成正式所有权翻转。
+  - 空闲判定综合层：DSH 自己的回合与已登记作业由会话日志事件识别；但 DSH 之外的独立进程/手工脚本仍只能靠 DSH 数据与工作区文件元数据变化识别，超过 24 小时未结算的陈旧 turn/job 会被忽略，超过 24 小时仍在运行的真实长任务因此也可能被漏判；Profile 插件与配置不参与自动指纹。启动闸门不能拦截目标 DSH 启动，仍需操作者先停止源端 DSH 并完成正式所有权翻转。
 - 单桌面入口与局域网配对向导：
   - `src/launcher.js` 是单桌面入口：状态目录存在有效 `setup.json` 时直接启动本机角色并打开界面（界面已有实例则只打开现有界面）；没有 `setup.json` 且没有 `role-state.json` 时以 `mode=new` 启动全新终端配对；有 `role-state.json` 但没有 `setup.json` 且未加 `--pair-existing` 时拒绝并提示。`--pair-existing` 以 `mode=re-pair` 显式进入历史终端重新配对，本机应用仍在运行时拒绝；`--no-open` 供诊断/自动化；`--state-dir` 指定状态目录。`src/cli.js setup` 映射到该入口。
   - 配对服务（`src/onboarding.js`）提供仅回环的本机向导页面与 API：`GET /api/onboarding/state`、`POST /api/onboarding/{start,stop,reset,request,confirm,cancel,accept,reject}`。源端与目标端都需由用户手动开始广播；候选、请求、验证码与计时器全部在服务端状态中维护，前端只展示。
@@ -268,7 +268,7 @@ node --test
 ## 当前明确未实现
 
 - 自动启动目标 DSH，以及由应用自动验证目标 DSH 启动后的会话与工作区界面；启动目标 DSH 始终由用户在目标交互式桌面手动完成
-- 正面识别不写盘的等待中 Agent/后台任务（自动同步与启动闸门只按 DSH 数据与工作区文件安静窗口判断），以及在目标 DSH 启动时强制终止进程（当前只告警并记录）
+- 正面识别 DSH 会话日志之外的独立进程/手工脚本活动，以及超过 24 小时仍未结算的陈旧 turn/job 的准确生命周期（当前按 24 小时阈值忽略）；在目标 DSH 启动时强制终止进程（当前只告警并记录）
 - 界面执行器自动停源；只有独立 CLI 显式传入 `--stop-source` 时才会停源。设置 `--drain-ms 0` 会跳过写入安静检查
 - Profile 配置同步（当前只暂存并安装插件投影，`cordis.yml`/`cordis.patch.yml` 等配置未同步）
 - 可信的同账号身份验证、双端凭据同步确认界面，以及模型 API Key / IM 机器人凭据的实际同步（当前默认关闭且不可用；DeepSeek 登录 grant 永不同步）

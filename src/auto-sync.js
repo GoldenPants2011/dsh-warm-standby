@@ -291,6 +291,17 @@ function roleSummary(role) {
   }
 }
 
+function describeSessionActivity(activity) {
+  const parts = []
+  if (Number.isInteger(activity?.activeTurns) && activity.activeTurns > 0) {
+    parts.push(`${activity.activeTurns} 个进行中的回合`)
+  }
+  if (Number.isInteger(activity?.runningJobs) && activity.runningJobs > 0) {
+    parts.push(`${activity.runningJobs} 个未结束的后台任务`)
+  }
+  return parts.join('、') || '回合或后台任务仍在进行'
+}
+
 /**
  * Source-side auto-sync controller.
  *
@@ -344,6 +355,7 @@ export function createAutoSyncController({
   let lastHeartbeatError = null
   let targetGuard = null
   let targetAutoSyncEnabled = null
+  let lastSessionBusy = false
 
   const nowMs = () => now().getTime()
   const iso = ms => new Date(ms).toISOString()
@@ -413,6 +425,18 @@ export function createAutoSyncController({
     if (!lastSnapshot.ok) {
       return { state: 'error', reason: 'workspace_scan_incomplete', message: '工作区文件盘点存在未解决问题，自动同步暂不执行。' }
     }
+    const sessionActivity = lastSnapshot.sessionActivity ?? null
+    if (sessionActivity && sessionActivity.ok === false) {
+      const detail = sessionActivity.errors?.[0]?.message ?? '无法读取 DSH 会话日志'
+      return { state: 'error', reason: 'session_activity_failed', message: `DSH 会话活动检测失败：${detail}` }
+    }
+    if (sessionActivity?.busy === true) {
+      return {
+        state: 'waiting',
+        reason: 'dsh_busy',
+        message: `DSH 正在工作（${describeSessionActivity(sessionActivity)}），等待回合或后台任务结束后再开始安静计时。`,
+      }
+    }
     if (quietForMs(t) < config.quietMs) {
       return {
         state: 'waiting',
@@ -459,11 +483,23 @@ export function createAutoSyncController({
         lastObservedSignature = snapshot.signature
         lastChangeAtMs = t
       }
+      const sessionActivity = snapshot.sessionActivity ?? null
+      const sessionBlocking = sessionActivity
+        ? sessionActivity.busy === true || sessionActivity.ok === false
+        : false
+      if (sessionBlocking) {
+        lastChangeAtMs = t
+        lastSessionBusy = true
+      } else if (lastSessionBusy) {
+        lastChangeAtMs = t
+        lastSessionBusy = false
+      }
     } catch (error) {
       snapshotError = error
       lastSnapshot = null
       lastObservedSignature = null
       lastChangeAtMs = null
+      lastSessionBusy = false
     }
   }
 
@@ -475,7 +511,14 @@ export function createAutoSyncController({
   function buildHeartbeat(t) {
     const snapshot = lastSnapshot
     const quiet = snapshot && lastChangeAtMs !== null ? Math.max(0, t - lastChangeAtMs) : 0
-    const drained = Boolean(snapshot?.ok === true && quiet >= config.quietMs)
+    const sessionActivity = snapshot?.sessionActivity ?? null
+    const busy = sessionActivity?.busy === true
+    const drained = Boolean(
+      snapshot?.ok === true
+      && sessionActivity?.ok !== false
+      && !busy
+      && quiet >= config.quietMs,
+    )
     const synced = partsSynced(snapshot)
     return {
       generatedAt: iso(t),
@@ -489,6 +532,11 @@ export function createAutoSyncController({
         workspaceFiles: snapshot?.workspaceFiles ?? 0,
         workspaces: snapshot?.workspaces ?? 0,
         ok: snapshot?.ok === true,
+        busy,
+        busyReason: sessionActivity?.reason ?? null,
+        activeTurns: sessionActivity?.activeTurns ?? 0,
+        runningJobs: sessionActivity?.runningJobs ?? 0,
+        sessionsWithLogs: sessionActivity?.sessions ?? 0,
         lastActivityChangeAt: lastChangeAtMs !== null ? iso(lastChangeAtMs) : null,
       },
       autoSync: {
@@ -658,6 +706,7 @@ export function createAutoSyncController({
         lastSnapshot = null
         lastObservedSignature = null
         lastChangeAtMs = null
+        lastSessionBusy = false
         setPhase(evaluatePhase(t))
         await sendHeartbeatSafe()
         return getStatus()
@@ -723,6 +772,7 @@ export function createAutoSyncController({
       lastSnapshot = null
       lastObservedSignature = null
       lastChangeAtMs = null
+      lastSessionBusy = false
     }
     setPhase(evaluatePhase(nowMs()))
     if (!silent) {
@@ -763,9 +813,14 @@ export function createAutoSyncController({
             workspaceBytes: snapshot.workspaceBytes ?? 0,
             workspaces: snapshot.workspaces ?? 0,
             issues: snapshot.issues ?? [],
+            busy: snapshot.sessionActivity?.busy === true,
+            activeTurns: snapshot.sessionActivity?.activeTurns ?? 0,
+            runningJobs: snapshot.sessionActivity?.runningJobs ?? 0,
+            sessionsWithLogs: snapshot.sessionActivity?.sessions ?? 0,
             checkedAt: snapshot.generatedAt ?? null,
           }
         : null,
+      sessionActivity: snapshot?.sessionActivity ?? null,
       snapshotError: snapshotError
         ? { code: snapshotError.code ?? 'activity_scan_failed', message: snapshotError.message ?? String(snapshotError) }
         : null,

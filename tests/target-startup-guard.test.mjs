@@ -210,3 +210,41 @@ test('guard explains disabled or paused auto-sync instead of a generic sync-inco
   assert.ok(codes.includes('target_auto_sync_disabled'))
   assert.match(status.blockers.find(item => item.code === 'source_not_drained').message, /目标端自动同步开关已关闭/)
 })
+
+test('guard reports an active source turn or background job as not drained', async () => {
+  const h = guardHarness()
+  await h.guard.noteSourceStatus(heartbeatPayload({
+    activity: {
+      drained: false,
+      busy: true,
+      busyReason: 'active-turn',
+      activeTurns: 1,
+      runningJobs: 0,
+      quietForMs: 0,
+      dshFiles: 2,
+      workspaceFiles: 3,
+      workspaces: 1,
+      ok: true,
+    },
+    autoSync: {
+      enabled: true,
+      state: 'waiting',
+      reason: 'dsh_busy',
+      lastSyncAt: null,
+      lastAttemptAt: null,
+      lastError: null,
+    },
+    sync: {
+      synced: false,
+      stagingUpdatedAt: 's1',
+      workspaceFilesUpdatedAt: 'w1',
+      completedAt: null,
+    },
+  }))
+  h.setProcessCount(1)
+  const status = await h.guard.checkNow()
+  assert.equal(status.state, 'dsh_running_unsafe')
+  const drained = status.blockers.find(item => item.code === 'source_not_drained')
+  assert.ok(drained)
+  assert.match(drained.message, /进行中的回合或未结束的后台任务/)
+})

@@ -25,6 +25,7 @@ import {
   sourceActivitySnapshot,
 } from './auto-sync.js'
 import { createOperationTracker } from './operation-progress.js'
+import { createDshSessionActivityDetector } from './dsh-session-activity.js'
 import { assessCredentialSync, inspectCredentials } from './credentials.js'
 import { detectEnvironment } from './environment.js'
 import { compareManifestToBaseline } from './incremental.js'
@@ -404,18 +405,36 @@ export function createStandbyServer({
     return client.reportSourceStatus(payload)
   }
 
-  const autoSyncController = createAutoSyncController({
-    stateDir: effectiveStateDir,
-    collectSnapshot: async () => {
-      const { workspaces } = await readAutoSyncWorkspaces(autoSyncDshHome)
-      const selection = await readWorkspaceFilesSelection(effectiveStateDir)
-      return sourceActivitySnapshot({
+  const dshSessionActivity = createDshSessionActivityDetector({ dshHome: autoSyncDshHome })
+  const collectAutoSyncSnapshot = async () => {
+    const { workspaces } = await readAutoSyncWorkspaces(autoSyncDshHome)
+    const selection = await readWorkspaceFilesSelection(effectiveStateDir)
+    const [snapshot, sessionActivity] = await Promise.all([
+      sourceActivitySnapshot({
         dshHome: autoSyncDshHome,
         workspaces,
         selectedOptionals: selection?.selectedOptionals ?? [],
         excludedWorkspaceIds: selection?.excludedWorkspaceIds ?? [],
-      })
-    },
+      }),
+      dshSessionActivity.refresh().catch(error => ({
+        ok: false,
+        busy: true,
+        reason: 'session_activity_error',
+        sessions: 0,
+        activeTurns: 0,
+        runningJobs: 0,
+        activeTurnDetails: [],
+        runningJobDetails: [],
+        errors: [{ sessionId: null, message: error?.message ?? String(error) }],
+        generatedAt: new Date().toISOString(),
+      })),
+    ])
+    return { ...snapshot, sessionActivity }
+  }
+
+  const autoSyncController = createAutoSyncController({
+    stateDir: effectiveStateDir,
+    collectSnapshot: collectAutoSyncSnapshot,
     getRole: () => roleStore.ensure(),
     isConfigured: () => peerConfig().configured === true,
     isBusy: isSourceOperationInFlight,

@@ -51,6 +51,7 @@
 | 清单 | `src/manifest.js`、`src/zstd-frames.js`、`src/attachments.js`、`src/incremental.js`、`src/credentials.js` | 清单、Zstd 帧校验、附件哈希、增量、只读凭据盘点 |
 | 同步 | `src/link-crypto.js`、`src/link-client.js`、`src/staging-engine.js`、`src/staging-sync.js`、`src/profile-sync.js` | 密钥/加密信封、源端链路客户端、目标暂存状态机、暂存/Profile 同步 |
 | 自动同步 | `src/auto-sync.js` | 源端活动元数据指纹（DSH 数据 + 工作区文件）、安静窗口、默认关闭的双端开关、自动增量同步控制器与源端状态心跳 |
+| 活动检测 | `src/dsh-session-activity.js` | 增量读取 DSH 会话日志的 turn/job 事件，识别进行中的回合与未结束后台任务，避免思考/长命令期间误判安静 |
 | 目标启动闸门 | `src/target-startup-guard.js` | 目标 DSH 进程探测、源端心跳校验、DSH 启动时两次连续确认与告警记录 |
 | 备份治理 | `src/backup-inventory.js` | 目标端旧备份/旧 apply 数据的只读占用盘点、引用分析与明确确认后的清理 |
 | 工作区文件 | `src/workspace-files.js`、`src/workspace-files-sync.js`、`src/workspace-registry.js` | 完整镜像盘点、内容寻址对象同步、`workspace.json` 重写 |
