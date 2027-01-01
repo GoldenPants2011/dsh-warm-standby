@@ -4,6 +4,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { ActivationApplyError, applyActivationDshData } from './activation-apply.js'
 import { ActivationBackupError, createActivationBackup, readActivationBackup } from './activation-backup.js'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { probeTargetSystem } from './process-probe.js'
 import { APP_INFO } from './app-info.js'
 import { BackupCleanupError, cleanupTargetBackups, inspectTargetBackups } from './backup-inventory.js'
@@ -150,7 +151,7 @@ async function writeStandbyRefresh(stateDir, record) {
   const file = path.join(path.resolve(stateDir), STANDBY_REFRESH_FILE)
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporary, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
-  await rename(temporary, file)
+  await replaceFileWithRetry(temporary, file)
 }
 
 function newRefreshRecord(relationship) {
@@ -249,7 +250,7 @@ export function createReceiverServer({
         updatedAt: new Date().toISOString(),
         relationship: peer,
       }, null, 2), 'utf8')
-      await rename(temporary, file)
+      await replaceFileWithRetry(temporary, file)
     } catch {}
   }
 
@@ -345,14 +346,18 @@ export function createReceiverServer({
   async function refreshFreshness(sender) {
     const { usableStaging, usableWorkspace, usableProfile } = await snapshotForSender(sender)
     const refresh = await readStandbyRefresh(stateDir)
+    const view = usableStaging ? await mappingView(usableStaging).catch(() => null) : null
+    const mappingUpdatedAt = view?.updatedAt ?? null
     const relationshipMatches = Boolean(refresh
       && refresh.relationshipId === sender.relationshipId
       && refresh.activeNodeId === sender.nodeId
       && refresh.epoch === sender.epoch)
     const workspaceFresh = Boolean(relationshipMatches && usableWorkspace
-      && refresh.parts?.workspaceFiles?.updatedAt === usableWorkspace.updatedAt)
+      && refresh.parts?.workspaceFiles?.updatedAt === usableWorkspace.updatedAt
+      && (refresh.parts?.workspaceFiles?.mappingUpdatedAt ?? null) === mappingUpdatedAt)
     const dshFresh = Boolean(relationshipMatches && usableStaging
-      && refresh.parts?.dshData?.updatedAt === usableStaging.updatedAt)
+      && refresh.parts?.dshData?.updatedAt === usableStaging.updatedAt
+      && (refresh.parts?.dshData?.mappingUpdatedAt ?? null) === mappingUpdatedAt)
     const profileFresh = !usableProfile
       || Boolean(relationshipMatches && refresh.parts?.profile?.updatedAt === usableProfile.updatedAt)
     return {
@@ -366,7 +371,7 @@ export function createReceiverServer({
     }
   }
 
-  async function recordRefreshPart(sender, part, updatedAt) {
+  async function recordRefreshPart(sender, part, updatedAt, mappingUpdatedAt = null) {
     let record = await readStandbyRefresh(stateDir)
     if (!record
       || record.schema !== STANDBY_REFRESH_SCHEMA
@@ -375,7 +380,9 @@ export function createReceiverServer({
       || record.epoch !== sender.epoch) {
       record = newRefreshRecord(sender)
     }
-    record.parts = { ...(record.parts ?? {}), [part]: { updatedAt: updatedAt ?? null, completedAt: new Date().toISOString() } }
+    const entry = { updatedAt: updatedAt ?? null, completedAt: new Date().toISOString() }
+    if (part !== 'profile') entry.mappingUpdatedAt = mappingUpdatedAt ?? null
+    record.parts = { ...(record.parts ?? {}), [part]: entry }
     record.updatedAt = new Date().toISOString()
     await writeStandbyRefresh(stateDir, record)
     return record
@@ -725,6 +732,7 @@ export function createReceiverServer({
           const workspaceState = await readWorkspaceFilesStagingState(stateDir)
           if (!workspaceState) throw new ReceiverError('workspace_files_missing', '待命端还没有已提交的工作区文件快照。')
           const view = await mappingView(state)
+          const freshness = await refreshFreshness(sender)
           const operation = operations.start('standby-refresh-workspace-files', {
             label: '刷新待命端工作区文件',
             message: '写入映射目录并保留覆盖前备份',
@@ -732,7 +740,22 @@ export function createReceiverServer({
             total: null,
           })
           try {
-            if (!await readActivationBackup(stateDir)) {
+            if (freshness.parts.workspaceFiles) {
+              payload = {
+                ok: true,
+                protocol: LINK_PROTOCOL_VERSION,
+                result: {
+                  skipped: true,
+                  reason: 'already_fresh',
+                  addedFiles: 0,
+                  overwrittenFiles: 0,
+                  unchangedFiles: workspaceState.summary?.fileCount ?? 0,
+                  bytesWritten: 0,
+                },
+              }
+              operation.complete({ message: '待命端工作区活动数据已是最新，跳过写入', result: payload.result })
+            } else {
+              if (!await readActivationBackup(stateDir)) {
               await createActivationBackup({
                 stateDir,
                 dshHome,
@@ -740,34 +763,36 @@ export function createReceiverServer({
                 backupsRoot: paths.effective.activationBackupsDir,
                 probe: probeDsh,
               })
-            }
-            const record = await applyWorkspaceFilePlan({
-              stateDir,
-              mappingView: view,
-              objectsRoot: path.join(paths.effective.workspaceFilesStagingDir, 'objects'),
-              backupsRoot: paths.effective.activationBackupsDir,
-              confirm: true,
-              probe: probeDsh,
-            })
-            await recordRefreshPart(sender, 'workspaceFiles', workspaceState.updatedAt)
-            await activityLog.action('standby.refresh_workspace', '刷新待命端工作区文件', {
-              addedFiles: record.addedFiles,
-              overwrittenFiles: record.overwrittenFiles,
-              bytesWritten: record.bytesWritten,
-              backupName: record.backupName,
-            })
-            payload = {
-              ok: true,
-              protocol: LINK_PROTOCOL_VERSION,
-              result: {
+              }
+              const record = await applyWorkspaceFilePlan({
+                stateDir,
+                mappingView: view,
+                objectsRoot: path.join(paths.effective.workspaceFilesStagingDir, 'objects'),
+                backupsRoot: paths.effective.activationBackupsDir,
+                confirm: true,
+                probe: probeDsh,
+              })
+              await recordRefreshPart(sender, 'workspaceFiles', workspaceState.updatedAt, view?.updatedAt ?? null)
+              await activityLog.action('standby.refresh_workspace', '刷新待命端工作区文件', {
                 addedFiles: record.addedFiles,
                 overwrittenFiles: record.overwrittenFiles,
                 unchangedFiles: record.unchangedFiles,
                 bytesWritten: record.bytesWritten,
                 backupName: record.backupName,
-              },
+              })
+              payload = {
+                ok: true,
+                protocol: LINK_PROTOCOL_VERSION,
+                result: {
+                  addedFiles: record.addedFiles,
+                  overwrittenFiles: record.overwrittenFiles,
+                  unchangedFiles: record.unchangedFiles,
+                  bytesWritten: record.bytesWritten,
+                  backupName: record.backupName,
+                },
+              }
+              operation.complete({ message: '待命端工作区文件已刷新', result: payload.result })
             }
-            operation.complete({ message: '待命端工作区文件已刷新', result: payload.result })
           } catch (error) {
             operation.fail(error)
             throw error
@@ -783,61 +808,92 @@ export function createReceiverServer({
           const state = await receiver.readState()
           if (!state) throw new ReceiverError('staging_missing', '待命端还没有已提交的 DSH 快照。')
           const view = await mappingView(state)
+          const freshness = await refreshFreshness(sender)
           const operation = operations.start('standby-refresh-dsh-data', {
             label: '刷新待命端 DSH 数据',
-            message: '备份后写入会话、附件与 workspace.json',
+            message: '增量写入变化的会话、附件与 workspace.json',
             unit: 'steps',
             total: null,
           })
           try {
-            await createActivationBackup({
-              stateDir,
-              dshHome,
-              profileName: profileFolder,
-              backupsRoot: paths.effective.activationBackupsDir,
-              probe: probeDsh,
-            })
-            const record = await applyActivationDshData({
-              stateDir,
-              stagingDir: paths.effective.stagingDir,
-              dshHome,
-              stagingState: state,
-              mappingView: view,
-              confirm: true,
-              probe: probeDsh,
-            })
-            await recordRefreshPart(sender, 'dshData', state.updatedAt)
-            const profileState = await readProfileStagingState(stateDir).catch(() => null)
-            if (profileState && sameRelationship(profileState.relationship, sender)) {
-              await installStagedProfile({
+            let record = null
+            const skippedDshData = freshness.parts.dshData === true
+            if (!skippedDshData) {
+              if (!await readActivationBackup(stateDir)) {
+                await createActivationBackup({
+                  stateDir,
+                  dshHome,
+                  profileName: profileFolder,
+                  backupsRoot: paths.effective.activationBackupsDir,
+                  probe: probeDsh,
+                })
+              }
+              record = await applyActivationDshData({
                 stateDir,
+                stagingDir: paths.effective.stagingDir,
                 dshHome,
-                profileName: profileFolder,
-                profileStagingRoot: paths.effective.profileStagingDir,
-                backupRoot: paths.effective.activationBackupsDir,
+                stagingState: state,
+                mappingView: view,
+                confirm: true,
                 probe: probeDsh,
               })
-              await recordRefreshPart(sender, 'profile', profileState.updatedAt)
+              await recordRefreshPart(sender, 'dshData', state.updatedAt, view?.updatedAt ?? null)
             }
+            const profileState = await readProfileStagingState(stateDir).catch(() => null)
+            let profileInstalled = false
+            let profileSkipped = true
+            if (profileState && sameRelationship(profileState.relationship, sender)) {
+              if (freshness.parts.profile) {
+                profileSkipped = true
+              } else {
+                await installStagedProfile({
+                  stateDir,
+                  dshHome,
+                  profileName: profileFolder,
+                  profileStagingRoot: paths.effective.profileStagingDir,
+                  backupRoot: paths.effective.activationBackupsDir,
+                  probe: probeDsh,
+                })
+                await recordRefreshPart(sender, 'profile', profileState.updatedAt)
+                profileInstalled = true
+                profileSkipped = false
+              }
+            }
+            const backupName = record?.backupName ?? (await readActivationBackup(stateDir))?.backupName ?? null
             await activityLog.action('standby.refresh_dsh', '刷新待命端 DSH 数据', {
-              runId: record.runId,
-              sessions: record.sessions,
-              sessionsSkipped: record.sessionsSkipped,
-              workspaces: record.workspaces,
-              backupName: record.backupName,
+              runId: record?.runId ?? null,
+              sessions: record?.sessions ?? 0,
+              sessionsUnchanged: record?.sessionsUnchanged ?? 0,
+              sessionsSkipped: record?.sessionsSkipped ?? 0,
+              workspaces: record?.workspaces ?? 0,
+              skippedDshData,
+              profileInstalled,
+              profileSkipped,
+              backupName,
             })
             payload = {
               ok: true,
               protocol: LINK_PROTOCOL_VERSION,
               result: {
-                runId: record.runId,
-                sessions: record.sessions,
-                sessionsSkipped: record.sessionsSkipped,
-                workspaces: record.workspaces,
-                backupName: record.backupName,
+                skippedDshData,
+                runId: record?.runId ?? null,
+                sessions: record?.sessions ?? 0,
+                sessionsUnchanged: record?.sessionsUnchanged ?? 0,
+                sessionsSkipped: record?.sessionsSkipped ?? 0,
+                attachmentsAdded: record?.attachmentsAdded ?? 0,
+                attachmentsUnchanged: record?.attachmentsUnchanged ?? 0,
+                workspaces: record?.workspaces ?? 0,
+                profileInstalled,
+                profileSkipped,
+                backupName,
               },
             }
-            operation.complete({ message: '待命端 DSH 数据已刷新', result: payload.result })
+            operation.complete({
+              message: skippedDshData
+                ? (profileInstalled ? '待命端 DSH 数据已是最新，仅安装更新的 Profile' : '待命端 DSH 与 Profile 活动数据已是最新，跳过写入')
+                : '待命端 DSH 数据已按变化增量刷新',
+              result: payload.result,
+            })
           } catch (error) {
             operation.fail(error)
             throw error

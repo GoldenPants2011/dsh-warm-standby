@@ -90,9 +90,9 @@ async function createFixture(root) {
       },
       sessions: {
         items: [
-          { id: 's1', group: group1, relativePath: rel1, header: { id: 'session-1', cwd: sourceW1 }, workspaceTitles: ['W1'], completeFrames: 2, completeBytes: buf1.length },
-          { id: 's2', group: group2, relativePath: rel2, header: { id: 'session-2', cwd: sourceW2 }, workspaceTitles: ['W2'], completeFrames: 1, completeBytes: buf2.length },
-          { id: 's3', group: group3, relativePath: rel3, header: { id: 'session-3', cwd: orphanRoot }, workspaceTitles: [], completeFrames: 1, completeBytes: buf3.length },
+          { id: 's1', group: group1, relativePath: rel1, header: { id: 'session-1', cwd: sourceW1 }, workspaceTitles: ['W1'], complete: true, completeFrames: 2, completeBytes: buf1.length, wholeSha256: sha256(buf1), prefixSha256: sha256(buf1) },
+          { id: 's2', group: group2, relativePath: rel2, header: { id: 'session-2', cwd: sourceW2 }, workspaceTitles: ['W2'], complete: true, completeFrames: 1, completeBytes: buf2.length, wholeSha256: sha256(buf2), prefixSha256: sha256(buf2) },
+          { id: 's3', group: group3, relativePath: rel3, header: { id: 'session-3', cwd: orphanRoot }, workspaceTitles: [], complete: true, completeFrames: 1, completeBytes: buf3.length, wholeSha256: sha256(buf3), prefixSha256: sha256(buf3) },
         ],
       },
     },
@@ -184,4 +184,62 @@ test('activation apply refuses without confirmation, stopped DSH and activation 
     error => error instanceof ActivationApplyError && error.code === 'activation_sessions_blocked',
   )
   assert.equal(await readFile(path.join(fixture.dshHome, 'storages', 'workspace.json'), 'utf8'), '{"old":true}')
+})
+
+test('activation apply rewrites only changed sessions and copies only new attachments on repeat', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-warm-standby-activation-incremental-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fixture = await createFixture(root)
+  const probe = async () => ({ dshProcessCount: 0 })
+  const base = {
+    stateDir: fixture.stateDir,
+    stagingDir: fixture.stagingDir,
+    dshHome: fixture.dshHome,
+    stagingState: fixture.stagingState,
+    mappingView: fixture.mappingView,
+    probe,
+    confirm: true,
+  }
+  const first = await applyActivationDshData({ ...base, now: new Date('2026-01-02T03:04:05.000Z') })
+  assert.equal(first.sessions, 1)
+  assert.equal(first.attachmentsAdded, 1)
+  assert.equal(first.attachmentsRemoved, 1)
+
+  const repeat = await applyActivationDshData({ ...base, now: new Date('2026-01-02T03:05:00.000Z') })
+  assert.equal(repeat.sessions, 0)
+  assert.equal(repeat.sessionsUnchanged, 1)
+  assert.equal(repeat.attachmentsAdded, 0)
+  assert.equal(repeat.attachmentsRemoved, 0)
+  assert.equal(repeat.attachmentsUnchanged, 1)
+
+  // A new attachment is copied without touching the existing object/session.
+  const newDigest = 'c'.repeat(64)
+  const newObject = path.join(fixture.stagingDir, 'attachments', 'v1', 'objects', 'cc', newDigest)
+  await mkdir(path.dirname(newObject), { recursive: true })
+  await writeFile(newObject, 'another-attachment')
+  const added = await applyActivationDshData({ ...base, now: new Date('2026-01-02T03:06:00.000Z') })
+  assert.equal(added.sessions, 0)
+  assert.equal(added.attachmentsAdded, 1)
+  assert.equal(added.attachmentsUnchanged, 1)
+  assert.equal(await readFile(path.join(fixture.dshHome, 'attachments', 'v1', 'objects', 'cc', newDigest), 'utf8'), 'another-attachment')
+
+  // A changed source session hash rewrites only that session.
+  const extended = Buffer.concat([fixture.buf1, frame([JSON.stringify({ type: 'a', seq: 2, data: { cwd: fixture.sourceW1 } })])])
+  const rel1 = `sessions/${encodeWorkspaceGroup(fixture.sourceW1)}/dir1/session.v4.jsonl.zstd`
+  await writeFile(path.join(fixture.stagingDir, ...rel1.split('/')), extended)
+  const item = fixture.stagingState.manifest.sessions.items[0]
+  item.completeBytes = extended.length
+  item.sizeBytes = extended.length
+  item.completeFrames = 3
+  item.wholeSha256 = sha256(extended)
+  item.prefixSha256 = sha256(extended)
+  const changed = await applyActivationDshData({ ...base, now: new Date('2026-01-02T03:07:00.000Z') })
+  assert.equal(changed.sessions, 1)
+  assert.equal(changed.sessionsUnchanged, 0)
+  assert.equal(changed.attachmentsAdded, 0)
+  const targetGroup = encodeWorkspaceGroup(fixture.targetW1)
+  const targetSession = path.join(fixture.dshHome, 'sessions', targetGroup, 'dir1', 'session.v4.jsonl.zstd')
+  const frames = decodeFrames(await readFile(targetSession))
+  assert.equal(frames.length, 3)
+  assert.equal(frames[2][0].data.cwd, fixture.targetW1)
 })

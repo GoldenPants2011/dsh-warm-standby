@@ -60,6 +60,8 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   await mkdir(targetWorkspaceDir, { recursive: true })
   await mkdir(path.join(sourceDshHome, 'profiles', 'desktop'), { recursive: true })
   await mkdir(path.join(targetDshHome, 'profiles', 'desktop'), { recursive: true })
+  await mkdir(path.join(sourceDshHome, 'profiles', 'desktop', 'node_modules', 'demo-plugin'), { recursive: true })
+  await writeFile(path.join(sourceDshHome, 'profiles', 'desktop', 'node_modules', 'demo-plugin', 'index.js'), 'export const demo = true\n', 'utf8')
   await writeFile(path.join(sourceWorkspaceDir, 'hello.txt'), 'hello v1', 'utf8')
   await writeFileAt(path.join(sourceDshHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({
     name: 'dsh-profile-desktop',
@@ -180,7 +182,10 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   assert.equal(syncProgress.unit, 'steps')
   assert.match(syncProgress.message, /个会话/)
   assert.match(syncProgress.message, /个文件/)
+  assert.match(syncProgress.message, /待命端活动数据已写入/)
   assert.equal(syncProgress.result?.dsh?.sessions, 1)
+  assert.ok(syncProgress.result?.activity?.workspaceRefresh)
+  assert.ok(syncProgress.result?.activity?.dshRefresh)
 
   // The standby console must read its own snapshot stores, not the active node's empty receiver staging.
   const standbyView = (await api(targetUi, '/api/status')).payload
@@ -188,6 +193,8 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
   assert.equal(standbyView.localStandby.staging.exists, true)
   assert.equal(standbyView.localStandby.staging.sessions.count, sourceStatus.peer.status.staging.sessions.count)
   assert.equal(standbyView.localStandby.workspaceFiles.exists, true)
+  assert.equal(sourceStatus.peer.status.refresh.fresh, true)
+  assert.equal(standbyView.localStandby.refresh.fresh, true)
 
   result = await api(sourceUi, '/api/standby/mapping', {
     method: 'PUT',
@@ -202,21 +209,21 @@ test('planned switchover refreshes the standby, promotes it, follows the active 
 
   result = await api(sourceUi, '/api/standby/refresh/dsh-data', { method: 'POST' })
   assert.equal(result.status, 200, result.text)
+  assert.equal(result.payload.result.profileSkipped, true)
   const targetStaging = await readStagingState({ stateDir: targetStateDir, stagingDir: path.join(targetStateDir, 'staging') })
   assert.equal(targetStaging.relationship.nodeId, 'source')
   const targetSessionFile = path.join(targetDshHome, 'sessions', encodeWorkspaceGroup(targetWorkspaceDir), sessionId, 'session.v4.jsonl.zstd')
   const targetSessionBytes = await readFile(targetSessionFile)
   assert.ok(targetSessionBytes.length > 0)
 
-  // Planned switch: stop DSH (simulated) -> final sync -> refresh standby -> promote.
-  result = await api(sourceUi, '/api/handover/final-sync', { method: 'POST' })
-  assert.equal(result.status, 200, result.text)
+  // The stopped-DSH "sync now" already wrote snapshots, a final-sync record and
+  // activity data. Promotion must not repeat a final sync or a fresh refresh.
   await sourceConsole.refreshPeerStatus()
-  sourceStatus = (await api(sourceUi, '/api/status')).payload
-  assert.equal(sourceStatus.finalSync.epoch, 1)
 
   result = await api(sourceUi, '/api/handover/orchestrate', { method: 'POST' })
   assert.equal(result.status, 200, result.text)
+  assert.equal(result.payload.result.skippedFinalSync, true)
+  assert.equal(result.payload.result.skippedRefresh, true)
   assert.equal(result.payload.relationship.activeNodeId, 'target')
   assert.equal(result.payload.relationship.epoch, 2)
 

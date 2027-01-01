@@ -1,6 +1,6 @@
 # 架构说明
 
-本文说明 `dsh-warm-standby` 0.3.3 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
+本文说明 `dsh-warm-standby` 0.4.0 的运行时组成、关系状态、同步/刷新/提升协议与模块边界。操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 设计目标
 
@@ -61,7 +61,7 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 
 两节点运行相同控制台。界面与接口都检查 `activeNodeId === nodeId`：只有 active 能执行同步、映射、提升（以及隐藏的刷新/备份/清理接口）；待命节点页面只读，且所有控制接口返回 `node_not_active`。提升后旧 active 的控制台自动切为只读，新 active 的控制台成为控制面。
 
-精简界面只显示角色/匹配状态、DSH/工作区/Profile 快照状态与“待命端活动数据”行、“立即同步”、进度、可折叠路径映射、“提升待命节点为 active”和可折叠活动日志。绿色“快照已同步”只表示待命端暂存已生成；活动数据只在提升时由后台写入，界面以“已写入/待写入”及操作进度说明。`/api/status` 同时返回 active 侧读取的对端快照（`peer.status`）和本机待命快照（`localStandby`）；待命控制台使用 `localStandby`，因此两端看到同一份暂存状态。进度按步骤并带会话数/文件数/上传大小；无上传不显示 0 B。工作区选择、会话预览、备份/清理、单独刷新等维护入口暂时隐藏，底层接口仍保留。`POST /api/sync/all` 一次推送三类快照；`POST /api/handover/orchestrate` 由后台顺序完成最终同步、刷新待命端（工作区 + DSH/Profile）与提升。配对向导与配对前目录配置默认隐藏，只有 `launcher --pair` 显式进入。
+精简界面只显示角色/匹配状态、DSH/工作区/Profile 快照状态与“待命端活动数据”行、“立即同步”、进度、可折叠路径映射、“提升待命节点为 active”和可折叠活动日志。绿色“快照已同步”只表示待命端暂存已生成；“待命端活动数据”由“立即同步”和提升的后台刷新写入，界面以“已写入/待写入”及操作进度说明。`/api/status` 同时返回 active 侧读取的对端快照（`peer.status`）和本机待命快照（`localStandby`）；待命控制台使用 `localStandby`，因此两端看到同一份暂存状态。操作进度栏目始终显示，刷新页面后运行中的后台操作仍可见并禁用冲突按钮；进度按步骤并带会话数/文件数/上传大小，无上传不显示 0 B。工作区选择、会话预览、备份/清理、单独刷新等维护入口暂时隐藏，底层接口仍保留。`POST /api/sync/all` 依次推送三类快照并增量刷新待命端活动数据；`POST /api/handover/orchestrate` 由后台顺序完成最终同步、刷新待命端（工作区 + DSH/Profile，跳过已是最新的部分）与提升。配对向导与配对前目录配置默认隐藏，只有 `launcher --pair` 显式进入。
 
 ### 关系一致性
 
@@ -85,21 +85,22 @@ active 节点控制台 ── 本机扫描/清单/快照 ──┐
 
 ### 自动同步
 
-`auto-sync.js` 默认开启，只在 active 且无提升意图时运行：轮询 DSH 数据与工作区文件的元数据签名，安静窗口达到后推送需要变化的部分（`staging`、`workspaceFiles`）。操作进度为 4 步（清单、DSH、工作区、完成）并带会话/附件对象/工作区/工作区文件数量与上传大小。控制台不再提供开关；待命节点不运行自动同步；接收代理不再有目标端自动同步开关。若活动节点是待命身份或存在提升意图，控制器进入 paused。Profile 不在后台自动同步范围内，由“立即同步”或提升准备更新。
+`auto-sync.js` 默认开启，只在 active 且无提升意图时运行：轮询 DSH 数据与工作区文件的元数据签名，安静窗口达到后推送需要变化的部分（`staging`、`workspaceFiles`）。操作进度为 4 步（清单、DSH、工作区、完成）并带会话/附件对象/工作区/工作区文件数量与上传大小。控制台不再提供开关；待命节点不运行自动同步；接收代理不再有目标端自动同步开关。若活动节点是待命身份或存在提升意图，控制器进入 paused。后台自动同步只写快照；Profile 不在后台自动同步范围内，由“立即同步”或提升准备更新。工作区源端清单按文件大小/mtime 复用已计算的 SHA-256；Profile 源端按路径/大小/mtime 签名跳过未变化的整包上传。
 
 ## 待命端刷新
 
 刷新是 active 面板发起的独立操作，只写待命端活动数据，不改变关系：
 
-- 刷新工作区文件：把待命端工作区快照写入映射目录；覆盖前备份；要求待命端 DSH 停止。若尚无激活前备份会先创建。
-- 刷新 DSH 数据：创建新的备份，写入会话/附件/workspace.json（按待命端映射改写路径），如存在 Profile 快照则安装 Profile；要求 DSH 停止。
-- 每次成功写入记录到 `standby-refresh.json`：`{relationshipId, activeNodeId, epoch, parts: {workspaceFiles:{updatedAt,completedAt}, dshData:{...}, profile:{...}}}`。提升要求工作区文件与 DSH 数据两部分都“新鲜”（记录的 `updatedAt` 等于当前暂存状态更新时间）；若存在 Profile 快照，Profile 也必须新鲜。后续同步改变快照时间会使对应的刷新记录过期，必须重新刷新才能提升。
+- 刷新工作区文件：把待命端工作区快照增量写入映射目录；覆盖前备份；要求待命端 DSH 停止。若尚无激活前备份会先创建。目标文件未变化时复用上次记录的 SHA-256 校验（大小/mtime 一致），只对新增/变化文件做哈希与写入。
+- 刷新 DSH 数据：若尚无激活前备份则创建；按增量只写入变化的会话、新增或修复的附件与 workspace.json（按待命端映射改写路径），移除目标端多余会话/附件前先备份；如存在 Profile 快照且尚未安装则安装 Profile；要求 DSH 停止。会话的源端清单哈希、目标大小/mtime 与映射指纹都未变时跳过该会话；未变化的附件对象保留原位。
+- 每次成功写入记录到 `standby-refresh.json`：`parts` 包含 `workspaceFiles`、`dshData`、`profile`，工作区/DSH 部分还记录写入时的 `mappingUpdatedAt`。提升要求工作区与 DSH 都“新鲜”（记录 `updatedAt` 等于当前暂存状态更新时间，且映射版本一致）；若存在 Profile 快照，Profile 也必须新鲜。后续同步改变快照或修改映射会使对应刷新记录过期。已新鲜的部分在“立即同步”或提升时直接跳过写入。
 
-`activation-backup.js` 负责备份目标现有 DSH 数据与 Profile；`activation-apply.js` 负责会话/附件/workspace 写入（旧数据保留在 `activation-apply/<runId>/old`）；`workspace-files-apply.js` 负责映射工作区写入与覆盖前备份；`profile-install.js` 负责 Profile 安装。这些引擎沿用原实现，但不再要求源端写栅栏或所有权代次。
+`activation-backup.js` 负责备份目标现有 DSH 数据与 Profile；`activation-apply.js` 负责增量会话/附件/workspace 写入与回滚（变化和被移除项的旧副本保留在 `activation-apply/<runId>/old`，并记录已应用会话的源哈希/目标大小/mtime 供下次跳过）；`workspace-files-apply.js` 负责映射工作区增量写入、覆盖前备份与校验缓存；`profile-install.js` 负责 Profile 安装；`profile-sync.js` 的暂存清理始终保留当前 `bundleId` 对应包与最新一个额外包，避免删除正在引用的暂存包。这些引擎沿用原实现，但不再要求源端写栅栏或所有权代次。关系文件和刷新记录等状态文件采用“临时文件 + 串行/重试 rename（`atomic-file.js`）”，吸收 Windows 上被杀毒/索引/并发读取短暂占用的 `EPERM`/`EBUSY`。
 
 ## 计划内提升协议
 
 1. 旧 active 的最终同步：要求本机 DSH 进程数为 0；运行 DSH/工作区/Profile 快照同步；在同步前后采集活动签名，若变化则拒绝并把最终同步标记为不稳定；成功写入 `final-sync.json`（含节点、活动节点、epoch、签名、时间）。
+   本机 DSH 已停止时，“立即同步”在推送快照后也会写入同样的最终同步记录；提升前若记录仍匹配当前数据签名且待命端刷新全部新鲜，则跳过重复的最终同步与刷新，直接进入提升。
 2. 旧 active 发起提升：再次要求 DSH 停止；校验 `final-sync.json` 匹配当前活动节点/epoch，且当前活动签名未变化；把本机关系写入提升意图，然后通过链路发送 `promotion-commit`。
 3. 待命端提交：校验请求是当前配对的对端 active、同关系同代次、提升意图完全匹配；要求本机待命、本机 DSH 进程数为 0、刷新记录新鲜；成功后写入 `activeNodeId=本机, epoch+1, handover=null` 并返回关系摘要。
 4. 旧 active 完成：用返回结果执行 `completePromotionOnSender`，写入 `activeNodeId=对端, epoch+1, handover=null`。若响应丢失或本地写入中断，后续 ping/状态对账发现对端已提升时会采用对端结果。

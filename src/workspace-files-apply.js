@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { readActivationBackup } from './activation-backup.js'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { probeTargetSystem } from './process-probe.js'
 import { readWorkspaceFilesStagingState } from './workspace-files-sync.js'
 
@@ -39,6 +40,15 @@ function targetFile(root, relativePath) {
   return resolved
 }
 
+async function readWorkspaceFilesApplyRun(stateDir) {
+  try {
+    const parsed = JSON.parse((await readFile(path.join(path.resolve(stateDir), 'workspace-files-apply-run.json'), 'utf8')).replace(/^\uFEFF/, ''))
+    return parsed && parsed.schema === 'dsh-warm-standby/workspace-files-apply-run@1' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 /**
  * Read-only plan for materializing staged workspace files into mapped target
  * directories. It never writes target workspace content.
@@ -49,6 +59,7 @@ export async function buildWorkspaceFileApplyPlan({
   objectsRoot = null,
   stateDir = null,
   collectOperations = false,
+  previousRecord = undefined,
   now = new Date(),
 } = {}) {
   let state = stagingState
@@ -69,6 +80,13 @@ export async function buildWorkspaceFileApplyPlan({
   const excludedWorkspaces = []
   const objectExists = new Map()
   const operations = []
+  const verifiedFiles = []
+  const prior = previousRecord === undefined && stateDir
+    ? await readWorkspaceFilesApplyRun(stateDir)
+    : previousRecord
+  const verifiedCache = new Map((prior?.verifiedFiles ?? [])
+    .filter(item => item && typeof item.workspaceId === 'string' && typeof item.relativePath === 'string')
+    .map(item => [`${item.workspaceId}\u0000${item.relativePath}`, item]))
   const totals = {
     workspaces: 0,
     files: 0,
@@ -171,12 +189,30 @@ export async function buildWorkspaceFileApplyPlan({
             action: 'overwrite',
           })
         }
-      } else if (await sha256File(destination) === file.sha256) {
-        item.unchanged.files += 1
-        item.unchanged.bytes += file.sizeBytes
-        totals.unchanged.files += 1
-        totals.unchanged.bytes += file.sizeBytes
       } else {
+        const cacheKey = `${workspace.workspaceId}\u0000${file.relativePath}`
+        const cached = verifiedCache.get(cacheKey)
+        const hashMatches = cached
+          && cached.sha256 === file.sha256
+          && cached.sizeBytes === file.sizeBytes
+          && cached.mtimeMs === targetInfo.mtimeMs
+          ? true
+          : await sha256File(destination) === file.sha256
+        if (hashMatches) {
+          item.unchanged.files += 1
+          item.unchanged.bytes += file.sizeBytes
+          totals.unchanged.files += 1
+          totals.unchanged.bytes += file.sizeBytes
+          if (collectOperations) {
+            verifiedFiles.push({
+              workspaceId: workspace.workspaceId,
+              relativePath: file.relativePath,
+              sha256: file.sha256,
+              sizeBytes: file.sizeBytes,
+              mtimeMs: targetInfo.mtimeMs,
+            })
+          }
+        } else {
         item.overwrite.files += 1
         item.overwrite.bytes += targetInfo.size
         totals.overwrite.files += 1
@@ -191,6 +227,7 @@ export async function buildWorkspaceFileApplyPlan({
             sizeBytes: file.sizeBytes,
             action: 'overwrite',
           })
+        }
         }
       }
     }
@@ -208,7 +245,7 @@ export async function buildWorkspaceFileApplyPlan({
     },
     workspaces,
     excludedWorkspaces,
-    ...(collectOperations ? { operations } : {}),
+    ...(collectOperations ? { operations, verifiedFiles } : {}),
     note: '只读比较计划：仅比较目标映射目录现有文件与暂存清单；已排除的工作区不参与后续写入；本计划不写入、不删除任何目标文件。',
   }
 }
@@ -294,7 +331,7 @@ export async function applyWorkspaceFilePlan({
       const temporary = `${operation.targetPath}.dsh-standby-${process.pid}.tmp`
       try {
         await copyFile(objectFile, temporary)
-        await rename(temporary, operation.targetPath)
+      await replaceFileWithRetry(temporary, operation.targetPath)
       } catch (error) {
         await rm(temporary, { force: true }).catch(() => {})
         throw error
@@ -328,6 +365,17 @@ export async function applyWorkspaceFilePlan({
     failure.backupDir = backupDir
     throw failure
   }
+  const verifiedFiles = [...(plan.verifiedFiles ?? [])]
+  for (const item of applied) {
+    const info = await stat(item.operation.targetPath)
+    verifiedFiles.push({
+      workspaceId: item.operation.workspaceId,
+      relativePath: item.operation.relativePath,
+      sha256: item.operation.sha256,
+      sizeBytes: item.operation.sizeBytes,
+      mtimeMs: info.mtimeMs,
+    })
+  }
   const record = {
     schema: 'dsh-warm-standby/workspace-files-apply-run@1',
     appliedAt: now.toISOString(),
@@ -338,12 +386,13 @@ export async function applyWorkspaceFilePlan({
     unchangedFiles: plan.summary.unchanged.files,
     bytesWritten,
     workspaces: plan.summary.workspaces,
+    verifiedFiles,
     note: '仅写入/覆盖映射目录中源端清单列出的文件；目标目录中未列入源端清单的文件保持不变。',
   }
   const recordFile = path.join(path.resolve(stateDir), 'workspace-files-apply-run.json')
-  const temporaryRecord = `${recordFile}.${process.pid}.tmp`
+  const temporaryRecord = `${recordFile}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporaryRecord, JSON.stringify(record, null, 2), 'utf8')
-  await rename(temporaryRecord, recordFile)
+  await replaceFileWithRetry(temporaryRecord, recordFile)
   return record
 }
 

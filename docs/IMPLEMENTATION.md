@@ -1,6 +1,6 @@
 # 实现细节
 
-当前版本 **0.3.3 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
+当前版本 **0.4.0 预览版**。本文件说明对称主备实现的模块边界、主要校验、测试覆盖与已知限制。完整架构见 [架构说明](ARCHITECTURE.md)，操作步骤见 [运维指南](OPERATIONS.md)。
 
 ## 运行时入口
 
@@ -30,20 +30,20 @@
 ## 控制台 API（`console-server.js`）
 
 - `GET /api/health`、`/api/status`、`/api/progress`、`/api/logs`、`/api/environment`、`/api/manifest`。
-- `POST /api/sync/all`：一次手动同步 DSH + 工作区 + Profile 快照。
+- `POST /api/sync/all`：手动同步 DSH + 工作区 + Profile 快照，并增量刷新待命端工作区、DSH 与 Profile 活动数据；进度共 5 步（快照 3 步 + 活动数据写入 2 步）。要求待命端 DSH 已停止。本机 DSH 已停止时会使用 `finalSyncWithRecord`，在同步前后校验活动签名并写入 `final-sync.json`，供随后提升快速复用。
 - `GET/POST /api/auto-sync`、`POST /api/auto-sync/run`。
 - `POST /api/staging/sync`、`/api/profile/sync`、`/api/workspace-files/plan`、`/api/workspace-files/sync`。
 - `GET/PUT /api/standby/mapping`、`POST /api/standby/preview`、`/api/standby/backup`。
 - `POST /api/standby/refresh/workspace-files`、`/api/standby/refresh/dsh-data`。
 - `GET /api/standby/backups`、`POST /api/standby/backups/cleanup`。
-- `POST /api/handover/orchestrate`：后台顺序执行最终同步、刷新待命端工作区/DSH（含 Profile）与提升，是精简控制台“提升待命节点为 active”调用的接口。`/api/handover/final-sync`、`/api/handover/promote`、`/api/handover/cancel` 与刷新/备份/预览接口仍保留用于维护/API 场景，但界面对应入口已隐藏。
+- `POST /api/handover/orchestrate`：后台顺序执行最终同步、刷新待命端工作区/DSH（含 Profile）与提升；已新鲜的刷新部分直接跳过。若已有匹配当前数据签名的最终同步记录，先跳过最终同步；若待命端刷新也全部新鲜，则连刷新一并跳过，只做关系提升。这是精简控制台“提升待命节点为 active”调用的接口。`/api/handover/final-sync`、`/api/handover/promote`、`/api/handover/cancel` 与刷新/备份/预览接口仍保留用于维护/API 场景，但界面对应入口已隐藏。
 - `GET /api/storage`（只读列出本机目录；配对后修改根目录由接口拒绝）。
 
 所有控制接口先经 `requireLocalActive`：只有 `activeNodeId === nodeId` 的节点可执行；待命节点返回 `node_not_active`。`/api/status` 聚合本机关系、对端关系/快照/刷新/待命端 guard、本机 guard、自动同步、选择项、最终同步记录与阻塞项，并返回 `localStandby`（本机读取的、关系/epoch 匹配的 DSH/工作区/Profile 暂存状态及 `standby-refresh.json` 刷新新鲜度）。`canControl` 仅在 active、无提升意图且双端关系校验通过时为 true。
 
 旧 `/api/baseline`、`/api/delta`、`/api/activation/*`、`/api/target/*` 端点已移除。控制台静态入口只提供新页面（`index.html` + `console.js`）。
 
-前端显示约定（0.3.3 精简面板）：只保留角色/匹配状态、DSH/工作区/Profile 快照状态、“待命端活动数据”行、“立即同步”、操作进度、可折叠路径映射、“提升待命节点为 active”与可折叠活动日志。绿色“快照已同步”只表示暂存快照已生成；“待命端活动数据”只在提升时由后台写入，界面显示“已写入/待写入”。active 控制台显示 `peer.status`，standby 控制台显示自己的 `localStandby`，避免两端不一致。同步进度按步骤带会话数、文件数、上传大小（无上传显示“无变化/无新增上传”，不显示 0 B）；提升时最终同步不覆盖 5 步进度总数。路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
+前端显示约定（0.4.0 精简面板）：只保留角色/匹配状态、DSH/工作区/Profile 快照状态、“待命端活动数据”行、“立即同步”、操作进度、可折叠路径映射、“提升待命节点为 active”与可折叠活动日志。绿色“快照已同步”只表示暂存快照已生成；“待命端活动数据”由“立即同步”和提升的后台刷新写入，界面显示“已写入/待写入”。操作进度栏目始终显示，空闲时给出提示；页面轮询同时等待状态、进度和日志，刷新后仍在运行的后台操作会禁用同步/提升/取消按钮，避免重复请求触发 `handover_busy`。active 控制台显示 `peer.status`，standby 控制台显示自己的 `localStandby`，避免两端不一致。同步进度按步骤带会话数、文件数、上传大小（无上传显示“无变化/无新增上传”，不显示 0 B）；提升时最终同步不覆盖 5 步进度总数。路径映射与活动日志使用可折叠 `<details>` 且折叠状态在轮询刷新间保留；关键 kv 行、成功结果提示与已完成/失败进度项使用旧版同款的品牌色/状态色高亮。
 
 ## 加密接收代理（`receiver-server.js`）
 
@@ -68,9 +68,10 @@
 
 待命端刷新：
 
-- 工作区刷新：如无激活前备份先创建；调用 `applyWorkspaceFilePlan`（按映射写目录、覆盖前备份、校验）；记录 `standby-refresh.json` 的 `workspaceFiles` 部分。
-- DSH 刷新：每次创建新备份；调用 `applyActivationDshData`（按映射改写会话/附件/workspace，旧数据保留在 `activation-apply/<runId>/old`）；如存在 Profile 快照则安装 Profile 并记录 `profile` 部分；记录 `dshData` 部分。
-- 刷新新鲜度：记录的 `updatedAt` 必须等于当前对应暂存状态更新时间；后续同步改变快照后旧刷新记录自动失效。
+- 工作区刷新：若该部分已新鲜则返回 `skipped:true`；如无激活前备份先创建；调用 `applyWorkspaceFilePlan`（按映射写目录、覆盖前备份、校验）；写入记录包含全部已验证文件的 SHA-256/大小/mtime，下次大小与 mtime 未变时复用该结果；记录 `workspaceFiles` 与 `mappingUpdatedAt`。
+- DSH 刷新：若 `dshData` 已新鲜则跳过会话写入；调用增量 `applyActivationDshData`：仅重写清单哈希或目标 stat 变化的会话、只补缺失/大小不符的附件、删除多余会话/附件前备份、workspace.json 内容未变则不写；若尚无激活前备份则创建；`apply` 记录保存映射指纹和每个已应用会话的源哈希/目标大小/mtime。Profile 已新鲜则跳过安装；否则安装并记录 `profile`。全部记录 `dshData` 及映射版本。
+- 刷新新鲜度：记录的 `updatedAt` 必须等于当前对应暂存状态更新时间；工作区/DSH 还比较 `mappingUpdatedAt`，映射保存后旧记录失效。后续同步改变快照后旧刷新记录自动失效。
+- 原子状态写入：`atomic-file.js` 对 `EPERM`/`EACCES`/`EBUSY` 做退避重试；`RelationshipStore.write` 在进程内串行，避免并发提升提交时在 Windows 上因目标文件被短暂占用而失败。
 
 ## 自动同步（`auto-sync.js`）
 
@@ -95,12 +96,15 @@
 
 ## 测试与验证
 
-`node --test` 当前覆盖（共 150+ 个用例）：
+`node --test` 当前覆盖（共 161 个用例）：
 
 - 关系状态与提升：校验、双端一致性、提升意图、待命端刷新/Dsh 停止门禁、两阶段提升、旧 active 对账、旧状态迁移。
 - 控制台：精简页面/静态资源、关系状态 API、自动同步配置持久化、方法/未知路由、待命只读与 `node_not_active`。
 - 加密链路：DSH 快照全量/增量、篡改拒绝、Profile 快照、工作区对象同步、待命端发送方/同代次门禁、旧 apply 记录不再锁同步。
-- 计划内切换端到端：`/api/sync/all` 全量同步 → 待命端映射 → 待命端刷新 → 最终同步 → `/api/handover/orchestrate` 后台最终同步/刷新/提升 epoch+1 → 控制台跟随 → 反向同步。
+- 计划内切换端到端：`/api/sync/all` 同步快照并写入待命端活动数据 → 待命端映射变更使刷新失效 → 待命端刷新 → Profile 未变化时跳过 → 最终同步 → `/api/handover/orchestrate` 后台最终同步/刷新（已新鲜部分跳过）/提升 epoch+1 → 控制台跟随 → 反向同步。
+- 提升快速路径：本机 DSH 已停止时“立即同步”写入最终同步记录并刷新活动数据；随后提升检测到记录与刷新均有效，跳过重复最终同步/刷新并成功提升 epoch+1。
+- 增量与可靠性：DSH 刷新仅重写变化会话、只复制新附件；工作区校验缓存；映射变更使工作区/DSH 刷新失效；关系文件写入重试与串行化；同步/提升并发保护。
+- Profile：未变化跳过必须同时匹配源端元数据签名与目标端当前 `bundleId`；暂存清理保留当前 bundle 与最新一个额外 bundle，覆盖多次连续同步后当前包仍可安装。
 - 自动同步端到端：安静窗口、DSH 回合/后台任务活动、增量推送、待命端 guard 只检测；启动器隔离端口双节点启动与关系状态。
 - 配对：邀请/验证码/确认/拒绝/取消/过期、无线密钥广播、本机目录前置校验、已有关系拒绝重新配对、对称 setup 与迁移。
 - 备份/清理、工作区盘点与路径映射、会话对齐与预览、附件/项目缓存/环境/清单等既有引擎。

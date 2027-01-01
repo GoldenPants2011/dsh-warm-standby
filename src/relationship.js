@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 
 export const RELATIONSHIP_SCHEMA = 'dsh-warm-standby/relationship@1'
 export const RELATIONSHIP_FILE = 'relationship.json'
@@ -454,6 +455,7 @@ export class RelationshipStore {
     this.nodeId = nodeId
     this.stateFile = path.join(this.stateDir, RELATIONSHIP_FILE)
     this._ensuring = null
+    this._writes = Promise.resolve()
   }
 
   async ensure() {
@@ -498,16 +500,23 @@ export class RelationshipStore {
 
   async write(value) {
     const normalized = assertValidRelationship(value, this.nodeId)
-    await mkdir(this.stateDir, { recursive: true })
-    const temporary = `${this.stateFile}.${process.pid}.${randomUUID()}.tmp`
-    await writeFile(temporary, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8')
-    try {
-      await rename(temporary, this.stateFile)
-    } catch (error) {
-      await rm(temporary, { force: true }).catch(() => {})
-      throw new RelationshipError('relationship_write_failed', `关系状态写入失败：${error.message}`, { cause: error })
+    const run = async () => {
+      await mkdir(this.stateDir, { recursive: true })
+      const temporary = `${this.stateFile}.${process.pid}.${randomUUID()}.tmp`
+      await writeFile(temporary, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8')
+      try {
+        await replaceFileWithRetry(temporary, this.stateFile)
+      } catch (error) {
+        await rm(temporary, { force: true }).catch(() => {})
+        throw new RelationshipError('relationship_write_failed', `关系状态写入失败：${error.message}`, { cause: error })
+      }
+      return normalized
     }
-    return normalized
+    // Serialize writes inside this process; temporary files avoid torn
+    // cross-process reads, and the rename retry absorbs transient Windows locks.
+    const pending = this._writes.then(run, run)
+    this._writes = pending.then(() => undefined, () => undefined)
+    return pending
   }
 
   async summary() {

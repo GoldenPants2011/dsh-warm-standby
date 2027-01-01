@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { cp, mkdir, readFile, rename, rm, stat, writeFile, copyFile } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { probeTargetSystem } from './process-probe.js'
 import {
   PROFILE_SYNC_EXCLUDED_PLUGINS,
@@ -184,6 +185,6 @@ export async function installStagedProfile({
   }
   const temporary = `${installationPath(stateDir)}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporary, JSON.stringify(record, null, 2), 'utf8')
-  await rename(temporary, installationPath(stateDir))
+  await replaceFileWithRetry(temporary, installationPath(stateDir))
   return record
 }

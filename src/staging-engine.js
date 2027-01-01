@@ -12,6 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { pipeline } from 'node:stream/promises'
 import { APP_INFO } from './app-info.js'
 import { inspectSessionFile } from './manifest.js'
@@ -75,7 +76,7 @@ async function atomicWriteJson(file, value) {
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
   await writeFile(temporary, JSON.stringify(value), 'utf8')
   try {
-    await rename(temporary, file)
+    await replaceFileWithRetry(temporary, file)
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {})
     throw error
@@ -85,11 +86,11 @@ async function atomicWriteJson(file, value) {
 async function replaceFile(temporary, destination) {
   await mkdir(path.dirname(destination), { recursive: true })
   try {
-    await rename(temporary, destination)
+    await replaceFileWithRetry(temporary, destination)
   } catch (error) {
     if (error.code !== 'EEXIST' && error.code !== 'EPERM') throw error
     await rm(destination, { force: true })
-    await rename(temporary, destination)
+    await replaceFileWithRetry(temporary, destination)
   }
 }
 

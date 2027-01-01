@@ -2,10 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { lstat, mkdir, open as openFile, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { LINK_PROTOCOL_VERSION } from './staging-engine.js'
 
 export const PROFILE_SYNC_INVENTORY_SCHEMA = 'dsh-warm-standby/profile-sync-inventory@1'
 export const PROFILE_STAGING_SCHEMA = 'dsh-warm-standby/profile-staging@1'
+export const PROFILE_SYNC_SIGNATURE_SCHEMA = 'dsh-warm-standby/profile-sync-signature@1'
+const PROFILE_SYNC_SIGNATURE_FILE = 'profile-sync-signature.json'
 export const PROFILE_SYNC_EXCLUDED_PLUGINS = Object.freeze(['dsh-lan-migration'])
 export const PROFILE_SYNC_EXCLUDED_CATEGORIES = Object.freeze([
   'credentials-and-login-state',
@@ -129,6 +132,87 @@ async function walkNodeModules({ profileDir, excludedPlugins, files, excluded })
       })
     }
   }
+}
+
+async function walkNodeModulesMetadata({ profileDir, excludedPlugins, entries }) {
+  const root = path.join(profileDir, 'node_modules')
+  const stack = ['']
+  while (stack.length > 0) {
+    const relativeDir = stack.pop()
+    const absoluteDir = relativeDir ? path.join(root, ...relativeDir.split('/')) : root
+    const children = await readdir(absoluteDir, { withFileTypes: true })
+    for (const entry of children) {
+      const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name
+      const absolute = path.join(absoluteDir, entry.name)
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        if (!relativeDir && (SKIP_NODE_MODULES_DIRS.has(entry.name) || excludedPlugins.includes(entry.name))) continue
+        stack.push(relative)
+        continue
+      }
+      if (!entry.isFile()) continue
+      if (!relativeDir && SKIP_NODE_MODULES_FILES.has(entry.name)) continue
+      if (entries.length >= MAX_PROFILE_FILES) {
+        throw new ProfileSyncError('profile_sync_too_many_files', `Profile node_modules 超过 ${MAX_PROFILE_FILES} 个文件的安全上限。`)
+      }
+      const info = await lstat(absolute)
+      if (info.size > MAX_SINGLE_FILE_BYTES) {
+        throw new ProfileSyncError('profile_sync_file_too_large', `Profile 文件超过单文件安全上限：node_modules/${relative}`)
+      }
+      entries.push({ relativePath: `node_modules/${relative}`, sizeBytes: info.size, mtimeMs: info.mtimeMs })
+    }
+  }
+}
+
+/**
+ * Cheap source-side change detector for the Profile projection. File content
+ * hashes and the upload are skipped only when every included node_modules
+ * entry keeps the same path, size and mtime and package.json content matches.
+ */
+export async function computeProfileSourceSignature({
+  profileDir,
+  excludedPlugins = PROFILE_SYNC_EXCLUDED_PLUGINS,
+} = {}) {
+  if (typeof profileDir !== 'string' || !profileDir) {
+    throw new ProfileSyncError('profile_dir_missing', '源端 Profile 目录不可用。')
+  }
+  const packageText = await readFile(path.join(profileDir, 'package.json'), 'utf8')
+  const pkg = JSON.parse(stripBom(packageText))
+  if (!isPlainObject(pkg)) throw new ProfileSyncError('profile_package_invalid', '源端 Profile package.json 结构无效。')
+  const excludedSet = new Set(excludedPlugins)
+  const bundles = (Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [])
+    .filter(name => typeof name === 'string' && name && !excludedSet.has(name))
+  const entries = []
+  await walkNodeModulesMetadata({ profileDir, excludedPlugins, entries })
+  entries.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0))
+  const hash = createHash('sha256')
+  hash.update(`package.json\0${sha256(Buffer.from(packageText, 'utf8'))}\n`)
+  for (const entry of entries) {
+    hash.update(`${entry.relativePath}\0${entry.sizeBytes}\0${entry.mtimeMs}\n`)
+  }
+  return {
+    signature: hash.digest('hex'),
+    profileFolder: path.basename(path.resolve(profileDir)),
+    files: entries.length + 1,
+    bytes: entries.reduce((sum, entry) => sum + entry.sizeBytes, 0) + Buffer.byteLength(packageText),
+    bundles: bundles.length,
+  }
+}
+
+export async function readProfileSyncSignature(stateDir) {
+  try {
+    const parsed = JSON.parse((await readFile(path.join(path.resolve(stateDir), PROFILE_SYNC_SIGNATURE_FILE), 'utf8')).replace(/^\uFEFF/, ''))
+    return parsed && parsed.schema === PROFILE_SYNC_SIGNATURE_SCHEMA ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export async function writeProfileSyncSignature(stateDir, record) {
+  const file = path.join(path.resolve(stateDir), PROFILE_SYNC_SIGNATURE_FILE)
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(temporary, JSON.stringify({ schema: PROFILE_SYNC_SIGNATURE_SCHEMA, ...record }, null, 2), 'utf8')
+  await replaceFileWithRetry(temporary, file)
 }
 
 function sha256File(file) {
@@ -609,7 +693,7 @@ export class ProfileStagingStore {
     }
     const temporary = `${this.paths.stateFile}.${process.pid}.${randomUUID()}.tmp`
     await writeFile(temporary, JSON.stringify(state, null, 2), 'utf8')
-    await rename(temporary, this.paths.stateFile)
+    await replaceFileWithRetry(temporary, this.paths.stateFile)
     await rm(this.uploadDir(syncId), { recursive: true, force: true }).catch(() => {})
     await this.pruneBundles()
     return { ok: true, staged: state }
@@ -622,10 +706,23 @@ export class ProfileStagingStore {
     } catch {
       return
     }
-    const dirs = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
-    while (dirs.length > 2) {
-      const oldest = dirs.shift()
-      await rm(path.join(this.paths.bundles, oldest), { recursive: true, force: true }).catch(() => {})
+    const state = await this.readState().catch(() => null)
+    const keep = new Set()
+    if (typeof state?.bundleId === 'string' && state.bundleId) keep.add(state.bundleId)
+    const dirs = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const info = await stat(path.join(this.paths.bundles, entry.name)).catch(() => null)
+      if (info?.isDirectory()) dirs.push({ name: entry.name, mtimeMs: info.mtimeMs })
+    }
+    dirs.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    for (const dir of dirs) {
+      if (keep.size >= 2) break
+      keep.add(dir.name)
+    }
+    for (const dir of dirs) {
+      if (keep.has(dir.name)) continue
+      await rm(path.join(this.paths.bundles, dir.name), { recursive: true, force: true }).catch(() => {})
     }
   }
 }

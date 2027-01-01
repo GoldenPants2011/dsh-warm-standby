@@ -189,6 +189,11 @@ function setNotice(tone, text) {
 
 async function runAction(label, action) {
   if (state.busy) return
+  if (serverIsBusy()) {
+    setNotice('warn', '后台仍有同步或提升操作在执行，请等“操作进度”中的任务完成后再试。')
+    render()
+    return
+  }
   state.busy = label
   setNotice(null, null)
   render()
@@ -230,13 +235,26 @@ function renderHeader(status) {
   )
 }
 
+function runningOperations() {
+  return (state.operations ?? []).filter(operation => operation?.state === 'running')
+}
+
+function serverIsBusy() {
+  return runningOperations().length > 0
+}
+
 function renderProgress() {
   const now = Date.now()
   const operations = state.operations.filter(operation => operation && (
     operation.state === 'running'
     || (operation.finishedAt && now - Date.parse(operation.finishedAt) < 25_000)
   ))
-  if (operations.length === 0) return null
+  if (operations.length === 0) {
+    return card(
+      { title: '操作进度', note: '本机同步、刷新与提升的执行进度；后台任务在刷新页面后仍会显示在这里。' },
+      h('p', { className: 'muted small' }, '当前没有同步或提升操作。后台自动同步与手动操作开始后会在这里显示步骤、数量与结果。'),
+    )
+  }
   return card(
     { title: '操作进度', note: '本机执行进度；后台最终同步、刷新与提升也会在这里显示。' },
     ...operations.map(operation => {
@@ -256,7 +274,8 @@ function renderProgress() {
         { className: `console-progress-item${stateClass}` },
         h('div', { className: 'console-progress-head' },
           h('strong', null, operation.label ?? operation.key ?? '操作'),
-          h('span', { className: `tag tag-${operation.state === 'failed' ? 'error' : operation.state === 'completed' ? 'success' : 'neutral'}` }, operation.state ?? 'running')),
+          h('span', { className: `tag tag-${operation.state === 'failed' ? 'error' : operation.state === 'completed' ? 'success' : 'neutral'}` },
+            operation.state === 'failed' ? '失败' : operation.state === 'completed' ? '完成' : operation.state === 'running' ? '进行中' : (operation.state ?? '进行中'))),
         h('p', { className: 'muted small' }, operation.message ?? ''),
         progressText ? h('p', { className: 'small mono' }, progressText) : null,
       )
@@ -356,12 +375,12 @@ function renderSyncCard(status) {
           h('span', { className: 'muted small' }, ` 已刷新到最新快照${refresh.refresh?.updatedAt ? ` · ${fmtTime(refresh.refresh.updatedAt)}` : ''}`))
       : h('div', null,
           syncBadge('待写入', 'warn'),
-          h('span', { className: 'muted small' }, ' 当前只生成了待命端快照；点击“提升待命节点为 active”时由后台写入并显示进度'))
+          h('span', { className: 'muted small' }, ' 当前只有待命端快照；点击“立即同步”或“提升待命节点为 active”后由后台写入活动数据并显示进度'))
   return card(
     {
       title: '同步',
       badges: [autoState],
-      note: '“快照已同步”表示待命端快照已生成，不代表活动数据已写入。待命端活动数据只在点击“提升待命节点为 active”时由后台写入（操作进度会显示最终同步/刷新/提升步骤）。后台自动同步持续推送 DSH 与工作区；Profile 随“立即同步”和提升更新。',
+      note: '“快照已同步”表示待命端快照已生成；“待命端活动数据”单独显示是否已写入。后台自动同步只写快照；点击“立即同步”会先生成最新快照，再由后台写入待命端工作区、DSH 与 Profile 活动数据（待命端 DSH 必须停止），提升时也会确保活动数据是最新快照。',
     },
     kv('后台自动同步', autoMessage),
     kv('DSH 快照', staging?.exists
@@ -385,10 +404,10 @@ function renderSyncCard(status) {
           h('button', {
             className: 'btn btn-primary',
             type: 'button',
-            disabled: Boolean(state.busy),
-            title: '手动同步 DSH、工作区与 Profile 快照到待命端；只生成待命端快照，不写待命端活动数据。活动数据在提升时由后台写入。',
+            disabled: Boolean(state.busy) || serverIsBusy(),
+            title: '生成最新 DSH、工作区与 Profile 快照，并写入待命端活动数据；需要待命端 DSH 已停止。',
             onClick: () => runAction('立即同步', () => api('/api/sync/all', { method: 'POST' })),
-          }, state.busy === '立即同步' ? '正在同步…' : '立即同步'),
+          }, state.busy === '立即同步' ? '正在同步并写入活动数据…' : (serverIsBusy() ? '后台操作进行中…' : '立即同步')),
         )
       : h('p', { className: 'muted small' }, '待命节点只读，不提供同步按钮。'),
   )
@@ -471,11 +490,13 @@ function renderHandoverCard(status) {
   const peerGuard = peer?.guard
   const localDshStopped = guard?.dshProcessCount === 0
   const peerDshStopped = peerGuard?.dshProcessCount === 0
-  const canPromote = active && !status.handover && localDshStopped && peerDshStopped && status.peer?.online === true
+  const busyOnServer = serverIsBusy()
+  const canPromote = active && !status.handover && localDshStopped && peerDshStopped && status.peer?.online === true && !busyOnServer
   const hints = []
   if (!localDshStopped) hints.push('先在桌面停止本机 DSH')
   if (!status.peer?.online) hints.push('确认对端在线')
   if (!peerDshStopped) hints.push('确认待命端 DSH 已停止')
+  if (busyOnServer) hints.push('等待“操作进度”中的同步或提升操作完成')
   return card(
     { title: '计划内切换', badges: [badge(status.handover ? '提升进行中' : '空闲', status.handover ? 'warn' : 'neutral')] },
     h('p', { className: 'card-note' }, '先在桌面手动停止本机 DSH，再点击按钮。后台会顺序完成最终同步、刷新待命端工作区/DSH/Profile，然后提升为 epoch+1；应用不会启动或停止 DSH。'),
@@ -494,12 +515,12 @@ function renderHandoverCard(status) {
               if (!window.confirm('确认把待命节点提升为 active？请确保本机与待命端 DSH 都已停止。后台会完成最终同步、刷新待命端并切换活动节点。')) return
               void runAction('提升待命节点为 active', () => api('/api/handover/orchestrate', { method: 'POST' }))
             },
-          }, '提升待命节点为 active'),
+          }, busyOnServer ? '同步/提升进行中…' : '提升待命节点为 active'),
           status.handover
             ? h('button', {
                 className: 'btn',
                 type: 'button',
-                disabled: Boolean(state.busy),
+                disabled: Boolean(state.busy) || busyOnServer,
                 onClick: () => runAction('取消提升', () => api('/api/handover/cancel', { method: 'POST' })),
               }, '取消进行中的提升')
             : null,
@@ -560,8 +581,7 @@ function render() {
 
 async function poll() {
   await loadStatus()
-  void loadProgress()
-  void loadLogs()
+  await Promise.all([loadProgress(), loadLogs()])
   render()
 }
 

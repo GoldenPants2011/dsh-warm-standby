@@ -55,6 +55,8 @@ test('console serves the single-node shell, reports the relationship and drops l
   assert.match(consoleScript, /\/api\/sync\/all/)
   assert.match(consoleScript, /待命端活动数据/)
   assert.match(consoleScript, /快照已同步/)
+  assert.match(consoleScript, /当前没有同步或提升操作/)
+  assert.match(consoleScript, /serverIsBusy/)
   assert.match(consoleScript, /\/api\/handover\/orchestrate/)
   assert.doesNotMatch(consoleScript, /创建待命端备份/)
   assert.doesNotMatch(consoleScript, /生成会话改写预览/)

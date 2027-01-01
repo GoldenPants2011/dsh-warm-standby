@@ -165,6 +165,15 @@ test('profile staging transfers chunks, verifies hashes and commits a separate s
   assert.equal(bundles.length, 2)
   assert.equal(second.staged.profile.bundles.length, 1)
   assert.equal((await readProfileStagingState(stateDir)).bundleId, second.staged.bundleId)
+  for (let index = 0; index < 5; index += 1) {
+    const next = await syncProfileToTarget({ profileDir, client })
+    const current = next.staged.bundleId
+    // The active staging state must always reference a bundle that still exists;
+    // pruning may only remove the older extra bundle, never the current one.
+    assert.equal(await readFile(path.join(stateDir, 'profile-staging', 'bundles', current, '.profile-inventory.json'), 'utf8').then(text => Boolean(text)), true)
+    assert.equal((await readdir(path.join(stateDir, 'profile-staging', 'bundles'))).length, 2)
+    assert.equal((await readProfileStagingState(stateDir)).bundleId, current)
+  }
 })
 
 test('profile staging rejects path traversal, excluded plugins and mismatched package.json', async t => {

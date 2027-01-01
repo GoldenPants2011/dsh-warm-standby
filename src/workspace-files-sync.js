@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { mkdir, open as openFile, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { LINK_PROTOCOL_VERSION } from './staging-engine.js'
 import { scanWorkspaceFiles } from './workspace-files.js'
 
@@ -62,6 +63,7 @@ export async function buildWorkspaceFileManifest({
   selectedOptionals = [],
   excludedWorkspaceIds = [],
   maxFiles,
+  hashCache = null,
 } = {}) {
   const plan = await scanWorkspaceFiles({
     workspaces,
@@ -88,17 +90,25 @@ export async function buildWorkspaceFileManifest({
     for (const file of item.files ?? []) {
       safeWorkspaceFileRelativePath(file.relativePath)
       let digest
+      const cacheKey = file.sourcePath
+      const cached = hashCache instanceof Map ? hashCache.get(cacheKey) : null
       try {
-        digest = await sha256File(file.sourcePath)
+        if (cached && cached.sizeBytes === file.sizeBytes && cached.mtimeMs === file.mtimeMs) {
+          digest = cached.sha256
+        } else {
+          digest = await sha256File(file.sourcePath)
+          const info = await stat(file.sourcePath)
+          if (!info.isFile() || info.size !== file.sizeBytes || info.mtimeMs !== file.mtimeMs) {
+            throw new WorkspaceFilesSyncError('workspace_file_changed', `工作区文件在盘点期间发生变化：${file.relativePath}`)
+          }
+          hashCache?.set(cacheKey, { sizeBytes: file.sizeBytes, mtimeMs: file.mtimeMs, sha256: digest })
+        }
       } catch (error) {
+        if (error instanceof WorkspaceFilesSyncError) throw error
         throw new WorkspaceFilesSyncError(
           'workspace_file_read_failed',
           `工作区文件读取失败：${file.relativePath}（${error.code ?? 'read_error'}）`,
         )
-      }
-      const info = await stat(file.sourcePath)
-      if (!info.isFile() || info.size !== file.sizeBytes) {
-        throw new WorkspaceFilesSyncError('workspace_file_changed', `工作区文件在盘点期间发生变化：${file.relativePath}`)
       }
       files.push({ relativePath: file.relativePath, sizeBytes: file.sizeBytes, sha256: digest })
       totalBytes += file.sizeBytes
@@ -153,6 +163,7 @@ export async function syncWorkspaceFilesToTarget({
   maxFiles,
   onProgress = null,
   automation = null,
+  hashCache = null,
 } = {}) {
   if (!client) throw new Error('client is required')
   onProgress?.({ phase: 'manifest', message: '盘点并生成工作区文件清单' })
@@ -160,6 +171,7 @@ export async function syncWorkspaceFilesToTarget({
     workspaces,
     selectedOptionals,
     excludedWorkspaceIds,
+    ...(hashCache instanceof Map ? { hashCache } : {}),
     ...(Number.isFinite(maxFiles) ? { maxFiles } : {}),
   })
   const syncId = randomUUID()
@@ -616,7 +628,7 @@ export class WorkspaceFilesStagingStore {
     }
     const temporary = `${this.paths.stateFile}.${process.pid}.${randomUUID()}.tmp`
     await writeFile(temporary, JSON.stringify(state, null, 2), 'utf8')
-    await rename(temporary, this.paths.stateFile)
+    await replaceFileWithRetry(temporary, this.paths.stateFile)
     await rm(uploadDir, { recursive: true, force: true }).catch(() => {})
     if (this._activePlan?.syncId === syncId) this._activePlan = null
     try {

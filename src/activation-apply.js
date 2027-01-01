@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { cp, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { readActivationBackup } from './activation-backup.js'
+import { replaceFileWithRetry } from './atomic-file.js'
 import { probeTargetSystem } from './process-probe.js'
 import {
   buildRewriteRoots,
@@ -51,6 +52,65 @@ async function movePath(source, destination) {
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
+}
+
+async function readActivationApplyRecord(stateDir) {
+  try {
+    const parsed = JSON.parse((await readFile(path.join(path.resolve(stateDir), 'activation-apply-run.json'), 'utf8')).replace(/^\uFEFF/, ''))
+    return parsed && parsed.schema === ACTIVATION_APPLY_RUN_SCHEMA ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function mappingFingerprint(mappingView) {
+  const workspaces = (mappingView?.workspaces ?? [])
+    .map(item => ({
+      workspaceId: item?.workspaceId ?? null,
+      sourcePath: item?.sourcePath ?? null,
+      targetPath: item?.targetPath ?? null,
+      mode: item?.mode ?? null,
+    }))
+    .sort((a, b) => String(a.workspaceId).localeCompare(String(b.workspaceId)))
+  return sha256(Buffer.from(JSON.stringify({ roots: buildRewriteRoots(mappingView), workspaces }), 'utf8'))
+}
+
+async function listRelativeFiles(root) {
+  const files = []
+  const stack = ['']
+  while (stack.length > 0) {
+    const relativeDir = stack.pop()
+    const absoluteDir = relativeDir ? path.join(root, ...relativeDir.split('/')) : root
+    let entries
+    try {
+      entries = await readdir(absoluteDir, { withFileTypes: true })
+    } catch (error) {
+      if (error.code === 'ENOENT') continue
+      throw error
+    }
+    for (const entry of entries) {
+      const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name
+      if (entry.isDirectory()) stack.push(relative)
+      else if (entry.isFile()) files.push(relative)
+    }
+  }
+  return files.sort()
+}
+
+async function pruneEmptyDirectories(root) {
+  let entries
+  try {
+    entries = await readdir(root, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const child = path.join(root, entry.name)
+    await pruneEmptyDirectories(child)
+    const remaining = await readdir(child).catch(() => null)
+    if (remaining && remaining.length === 0) await rm(child, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -152,12 +212,51 @@ export async function applyActivationDshData({
   const oldRoot = path.join(runDir, 'old')
   await rm(runDir, { recursive: true, force: true }).catch(() => {})
   await mkdir(path.join(prepared, 'sessions'), { recursive: true })
-  await mkdir(path.join(prepared, 'storages'), { recursive: true })
+  await mkdir(oldRoot, { recursive: true })
+
+  const targetRoot = path.resolve(dshHome)
+  const fingerprint = mappingFingerprint(mappingView)
+  const previousRecord = await readActivationApplyRecord(stateDir)
+  const previousApplied = previousRecord?.applied?.mappingFingerprint === fingerprint ? previousRecord.applied : null
+  const previousSessions = previousApplied?.sessions && typeof previousApplied.sessions === 'object'
+    ? previousApplied.sessions
+    : {}
+  const manifestByRelative = new Map((stagingState.manifest.sessions.items ?? [])
+    .filter(item => item && typeof item.relativePath === 'string')
+    .map(item => [item.relativePath, item]))
   const roots = buildRewriteRoots(mappingView)
   const writtenSessions = []
+  const sessionWrites = []
   const projectionDocuments = []
   const projectionIssues = []
-  for (const item of plan.items.filter(entry => entry.status === 'aligned')) {
+  const nextAppliedSessions = {}
+  let sessionsUnchanged = 0
+  const alignedItems = plan.items.filter(entry => entry.status === 'aligned')
+  const desiredSessionPaths = new Set()
+
+  for (const item of alignedItems) {
+    const targetRelativePath = String(item.targetRelativePath)
+    desiredSessionPaths.add(targetRelativePath)
+    const manifestItem = manifestByRelative.get(item.relativePath)
+    const sourceDigest = manifestItem?.complete === true
+      ? (typeof manifestItem.wholeSha256 === 'string'
+          ? manifestItem.wholeSha256
+          : (typeof manifestItem.prefixSha256 === 'string' ? manifestItem.prefixSha256 : null))
+      : null
+    const destination = path.join(targetRoot, ...targetRelativePath.split('/'))
+    const projectionId = item.headerId ?? manifestItem?.header?.id ?? item.id
+    const projectionFile = sessionProjectionCacheFile(dshHome, projectionId)
+    const targetInfo = await stat(destination).catch(() => null)
+    const previousEntry = previousSessions[targetRelativePath]
+    if (sourceDigest && previousEntry && targetInfo?.isFile()
+      && previousEntry.sourceDigest === sourceDigest
+      && previousEntry.targetSizeBytes === targetInfo.size
+      && previousEntry.targetMtimeMs === targetInfo.mtimeMs
+      && (previousEntry.projectionExpected !== true || await exists(projectionFile))) {
+      sessionsUnchanged += 1
+      nextAppliedSessions[targetRelativePath] = previousEntry
+      continue
+    }
     const sourceFile = path.join(path.resolve(stagingDir), ...String(item.relativePath).split('/'))
     let buffer
     try {
@@ -172,20 +271,23 @@ export async function applyActivationDshData({
     if (stats.changedFrames > 0) {
       validateRewrittenSessionBuffer(rewrittenBuffer, item.headerId ?? item.id)
     }
-    const segments = String(item.targetRelativePath).split('/')
+    const segments = targetRelativePath.split('/')
     if (segments[0] !== 'sessions' || segments.length < 4) {
       throw new ActivationApplyError('activation_session_target_invalid', `会话 ${item.id} 的目标路径无效。`)
     }
-    const destination = path.join(prepared, 'sessions', ...segments.slice(1))
-    await mkdir(path.dirname(destination), { recursive: true })
-    await writeFile(destination, rewrittenBuffer)
+    const preparedFile = path.join(prepared, ...segments)
+    await mkdir(path.dirname(preparedFile), { recursive: true })
+    await writeFile(preparedFile, rewrittenBuffer)
     writtenSessions.push(item.id)
+    const writeRecord = { item, targetRelativePath, destination, preparedFile, sourceDigest, projectionId, projectionExpected: false }
+    sessionWrites.push(writeRecord)
     try {
       const folded = summarizeSessionBuffer(rewrittenBuffer, { expectedId: item.headerId ?? item.id })
       projectionDocuments.push({
         sessionId: folded.header.id,
         document: buildSessionProjectionCacheDocument(folded),
       })
+      writeRecord.projectionExpected = true
     } catch (error) {
       projectionIssues.push({
         sessionId: item.id,
@@ -194,51 +296,140 @@ export async function applyActivationDshData({
       })
     }
   }
-  const stagingAttachments = path.join(path.resolve(stagingDir), 'attachments')
-  if (await exists(stagingAttachments)) {
-    await cp(stagingAttachments, path.join(prepared, 'attachments'), { recursive: true, force: true })
-  } else {
-    await mkdir(path.join(prepared, 'attachments'), { recursive: true })
-  }
-  await writeFile(
-    path.join(prepared, 'storages', 'workspace.json'),
-    `${JSON.stringify(rewritten.registry, null, 2)}\n`,
-    'utf8',
-  )
 
-  const targetSessions = path.join(path.resolve(dshHome), 'sessions')
-  const targetAttachments = path.join(path.resolve(dshHome), 'attachments')
-  const targetWorkspaceFile = path.join(path.resolve(dshHome), 'storages', 'workspace.json')
-  const swaps = [
-    { key: 'sessions', active: targetSessions, prepared: path.join(prepared, 'sessions') },
-    { key: 'attachments', active: targetAttachments, prepared: path.join(prepared, 'attachments') },
-    { key: 'workspaceRegistry', active: targetWorkspaceFile, prepared: path.join(prepared, 'storages', 'workspace.json') },
-  ]
-  const swapped = []
+  // Attachments are content-addressed and immutable. Keep objects already in
+  // the active DSH store and copy only missing objects, instead of replacing
+  // the whole ~1 GB tree on every refresh.
+  const stagingAttachments = path.join(path.resolve(stagingDir), 'attachments')
+  const targetAttachmentsRoot = path.join(targetRoot, 'attachments')
+  const desiredAttachments = new Map()
+  for (const relative of await listRelativeFiles(stagingAttachments)) {
+    const sourcePath = path.join(stagingAttachments, ...relative.split('/'))
+    const info = await stat(sourcePath)
+    desiredAttachments.set(`attachments/${relative}`, { sourcePath, sizeBytes: info.size })
+  }
+  const attachmentWrites = []
+  const attachmentRemovals = []
+  let attachmentsUnchanged = 0
+  for (const [relativePath, source] of desiredAttachments) {
+    const destination = path.join(targetRoot, ...relativePath.split('/'))
+    const info = await stat(destination).catch(() => null)
+    if (info?.isFile() && info.size === source.sizeBytes) {
+      attachmentsUnchanged += 1
+      continue
+    }
+    attachmentWrites.push({
+      relativePath,
+      sourcePath: source.sourcePath,
+      destination,
+      overwrite: Boolean(info),
+    })
+  }
+  for (const relative of await listRelativeFiles(targetAttachmentsRoot)) {
+    const relativePath = `attachments/${relative}`
+    if (desiredAttachments.has(relativePath)) continue
+    attachmentRemovals.push({
+      relativePath,
+      destination: path.join(targetAttachmentsRoot, ...relative.split('/')),
+    })
+  }
+
+  // Remove target-only session files (matching the previous whole-directory
+  // swap semantics) but back them up first so a failure can restore them.
+  const targetSessionsRoot = path.join(targetRoot, 'sessions')
+  const sessionRemovals = []
+  for (const relative of await listRelativeFiles(targetSessionsRoot)) {
+    const relativePath = `sessions/${relative}`
+    if (desiredSessionPaths.has(relativePath)) continue
+    sessionRemovals.push({ relativePath, destination: path.join(targetSessionsRoot, ...relative.split('/')) })
+  }
+
+  const targetWorkspaceFile = path.join(targetRoot, 'storages', 'workspace.json')
+  const newWorkspaceBuffer = Buffer.from(`${JSON.stringify(rewritten.registry, null, 2)}\n`, 'utf8')
+  const currentWorkspaceBuffer = await readFile(targetWorkspaceFile).catch(() => null)
+  const workspaceChanged = !currentWorkspaceBuffer || !currentWorkspaceBuffer.equals(newWorkspaceBuffer)
+
+  const rollbackEntries = []
+  async function backupTarget(targetPath, backupPath) {
+    const info = await stat(targetPath).catch(() => null)
+    if (!info?.isFile()) return null
+    await mkdir(path.dirname(backupPath), { recursive: true })
+    await copyFile(targetPath, backupPath)
+    return backupPath
+  }
+  async function installPrepared(sourcePath, destination) {
+    await mkdir(path.dirname(destination), { recursive: true })
+    const temporary = `${destination}.dsh-standby-${process.pid}-${randomUUID()}.tmp`
+    try {
+      await copyFile(sourcePath, temporary)
+      await replaceFileWithRetry(temporary, destination)
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {})
+      throw error
+    }
+  }
+
   try {
-    for (const swap of swaps) {
-      const oldPath = path.join(oldRoot, swap.key)
-      if (await exists(swap.active)) await movePath(swap.active, oldPath)
-      await movePath(swap.prepared, swap.active)
-      swapped.push({ ...swap, oldPath })
+    for (const write of sessionWrites) {
+      const backupFile = await backupTarget(write.destination, path.join(oldRoot, ...write.targetRelativePath.split('/')))
+      await installPrepared(write.preparedFile, write.destination)
+      rollbackEntries.push({ targetPath: write.destination, backupFile, added: !backupFile })
+      const info = await stat(write.destination)
+      nextAppliedSessions[write.targetRelativePath] = {
+        sourceDigest: write.sourceDigest,
+        targetSizeBytes: info.size,
+        targetMtimeMs: info.mtimeMs,
+        projectionExpected: write.projectionExpected === true,
+      }
+    }
+    for (const removal of sessionRemovals) {
+      const backupFile = await backupTarget(removal.destination, path.join(oldRoot, ...removal.relativePath.split('/')))
+      if (!backupFile) continue
+      await rm(removal.destination, { force: true })
+      rollbackEntries.push({ targetPath: removal.destination, backupFile, added: false })
+    }
+    for (const write of attachmentWrites) {
+      const backupFile = write.overwrite
+        ? await backupTarget(write.destination, path.join(oldRoot, ...write.relativePath.split('/')))
+        : null
+      await installPrepared(write.sourcePath, write.destination)
+      rollbackEntries.push({ targetPath: write.destination, backupFile, added: !backupFile })
+    }
+    for (const removal of attachmentRemovals) {
+      const backupFile = await backupTarget(removal.destination, path.join(oldRoot, ...removal.relativePath.split('/')))
+      if (!backupFile) continue
+      await rm(removal.destination, { force: true })
+      rollbackEntries.push({ targetPath: removal.destination, backupFile, added: false })
+    }
+    if (workspaceChanged) {
+      const backupFile = await backupTarget(targetWorkspaceFile, path.join(oldRoot, 'workspaceRegistry'))
+      await mkdir(path.dirname(targetWorkspaceFile), { recursive: true })
+      const temporary = `${targetWorkspaceFile}.dsh-standby-${process.pid}-${randomUUID()}.tmp`
+      await writeFile(temporary, newWorkspaceBuffer)
+      await replaceFileWithRetry(temporary, targetWorkspaceFile)
+      rollbackEntries.push({ targetPath: targetWorkspaceFile, backupFile, added: !backupFile })
     }
   } catch (error) {
-    for (const item of [...swapped].reverse()) {
-      await rm(item.active, { recursive: true, force: true }).catch(() => {})
-      if (await exists(item.oldPath)) await movePath(item.oldPath, item.active).catch(() => {})
-    }
-    for (const swap of swaps) {
-      if (!swapped.some(item => item.key === swap.key) && !(await exists(swap.active))) {
-        const oldPath = path.join(oldRoot, swap.key)
-        if (await exists(oldPath)) await movePath(oldPath, swap.active).catch(() => {})
-      }
+    for (const item of [...rollbackEntries].reverse()) {
+      try {
+        if (item.backupFile) {
+          await mkdir(path.dirname(item.targetPath), { recursive: true })
+          await copyFile(item.backupFile, item.targetPath)
+        } else if (item.added) {
+          await rm(item.targetPath, { force: true }).catch(() => {})
+        }
+      } catch {}
     }
     throw new ActivationApplyError(
       'activation_apply_failed',
-      `应用目标 DSH 数据失败（已尝试恢复旧数据，激活备份与旧副本仍保留在接收端状态目录）：${error.message}`,
+      `应用目标 DSH 数据失败（已尝试恢复旧数据，激活备份与本次旧副本仍保留在接收端状态目录）：${error.message}`,
       { cause: error },
     )
   }
+
+  await pruneEmptyDirectories(targetSessionsRoot)
+  await pruneEmptyDirectories(targetAttachmentsRoot)
+
   const sessionProjections = {
     available: projectionDocuments.length,
     written: 0,
@@ -274,7 +465,12 @@ export async function applyActivationDshData({
     appliedAt: now.toISOString(),
     runId,
     sessions: writtenSessions.length,
-    sessionsSkipped: plan.items.length - writtenSessions.length,
+    sessionsSkipped: plan.items.length - alignedItems.length,
+    sessionsUnchanged,
+    attachmentsAdded: attachmentWrites.filter(item => !item.overwrite).length,
+    attachmentsOverwritten: attachmentWrites.filter(item => item.overwrite).length,
+    attachmentsRemoved: attachmentRemovals.length,
+    attachmentsUnchanged,
     excludedOrphans: plan.summary.excludedOrphans,
     excludedWorkspaceSessions: plan.summary.excludedWorkspaceSessions,
     workspaces: Array.isArray(stagingState.manifest.workspace.workspaces)
@@ -282,12 +478,17 @@ export async function applyActivationDshData({
       : 0,
     backupName: backup.backupName,
     oldRoot,
+    applyBackup: '仅本次发生变化的会话、workspace.json、被移除的旧会话/附件与 Profile 会写入 oldRoot；未变化的附件不再整树复制。',
     sessionProjections,
-    note: '已把改写会话、attachments 与重写后的 workspace.json 切换到目标活动 DSH，并尽力为已恢复会话写入标题/列表元数据投影缓存；旧数据保留在 activation-apply/<run>/old 与激活备份中。目标 DSH 未启动。',
+    applied: {
+      mappingFingerprint: fingerprint,
+      sessions: nextAppliedSessions,
+    },
+    note: '已增量写入发生变化的会话、附件与 workspace.json；未变化的会话与附件保留原位。旧副本保留在 activation-apply/<run>/old 与既有激活备份中。目标 DSH 未启动。',
   }
   const recordFile = path.join(path.resolve(stateDir), 'activation-apply-run.json')
   const temporary = `${recordFile}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporary, JSON.stringify(record, null, 2), 'utf8')
-  await rename(temporary, recordFile)
+  await replaceFileWithRetry(temporary, recordFile)
   return record
 }
